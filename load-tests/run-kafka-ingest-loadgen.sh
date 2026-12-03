@@ -41,7 +41,6 @@ WATCH=""
 RPS=""
 PUBLISH_TIMEOUT="10m"
 SKIP_PUBLISH_WAIT=0
-WAIT_ONLY=0
 
 usage() {
   cat <<'EOF'
@@ -65,7 +64,6 @@ Flags:
                      wait this long after produce for rating lag 0 (default 10m)
   --skip-publish-wait
                      print the produce summary without waiting for rating lag
-  --wait-only        do not produce; wait until the rating group lag is 0
 EOF
 }
 
@@ -83,7 +81,6 @@ while [[ $# -gt 0 ]]; do
     --watch) WATCH="$2"; shift 2 ;;
     --publish-timeout) PUBLISH_TIMEOUT="$2"; shift 2 ;;
     --skip-publish-wait) SKIP_PUBLISH_WAIT=1; shift ;;
-    --wait-only) WAIT_ONLY=1; shift ;;
     *) echo "Unknown arg: $1" >&2; usage; exit 1 ;;
   esac
 done
@@ -104,9 +101,6 @@ args=(
 )
 if [[ "${SKIP_PUBLISH_WAIT}" == 1 ]]; then
   args+=(-skip-publish-wait)
-fi
-if [[ "${WAIT_ONLY}" == 1 ]]; then
-  args+=(-wait-only)
 fi
 if [[ -n "${RPS}" ]]; then
   args+=(-rps "${RPS}")

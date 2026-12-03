@@ -76,7 +76,6 @@ func main() {
 	watch := flag.String("watch", "", "comma-separated process name substrings to sample (for example the MPilot java process). The gateway is never started or called.")
 	publishTimeout := flag.Duration("publish-timeout", 10*time.Minute, "after produce finishes, wait this long for the rating consumer group lag to reach 0")
 	skipPublishWait := flag.Bool("skip-publish-wait", false, "do not wait for the rating consumer group after produce finishes")
-	waitOnly := flag.Bool("wait-only", false, "do not produce; wait until the rating consumer group lag reaches 0")
 	flag.Parse()
 
 	targetRPS := *rpsFlag
@@ -141,18 +140,6 @@ func main() {
 		os.Exit(1)
 	}
 	pingCancel()
-
-	if *waitOnly {
-		ratingGroup := names.ratingGroupPrefix + "-" + strings.TrimSpace(*tenantID)
-		fmt.Printf("waiting for %s lag on %s to reach 0 (timeout %s)\n", ratingGroup, topic, publishTimeout.String())
-		publish := waitForRatingPublish(client, ratingGroup, topic, time.Now(), *publishTimeout)
-		fmt.Printf("publish wait group=%s status=%s lag=%d elapsed=%.1fs\n",
-			ratingGroup, publish.Status, publish.Lag, publish.Elapsed.Seconds())
-		if publish.Status != "caught_up" {
-			os.Exit(4)
-		}
-		return
-	}
 
 	statsFile, err := os.Create(*statsOut)
 	if err != nil {

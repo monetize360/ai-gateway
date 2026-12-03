@@ -57,8 +57,10 @@ echo "resuming at ${RESUME_AT}"
 kubectl_exec kill -CONT "$JAVA_PID"
 
 echo "waiting for rating lag 0"
-KAFKA_BOOTSTRAP_SERVERS="$KAFKA_BOOTSTRAP_SERVERS" TENANT_ID="$TENANT_ID" ORGANIZATION_ID="$ORGANIZATION_ID" \
-  "${SCRIPT_DIR}/run-kafka-ingest-loadgen.sh" --pipeline postpaid --wait-only --publish-timeout "$PUBLISH_TIMEOUT"
+(
+  cd "${SCRIPT_DIR}/first-poll-wait"
+  GOWORK=off go run . -brokers "$KAFKA_BOOTSTRAP_SERVERS" -tenant-id "$TENANT_ID" -timeout "$PUBLISH_TIMEOUT"
+)
 
 LOG_FILE="${LOG_FILE:-/tmp/postpaid-worker-pod.log}"
 log_args=(-n "$WORKER_NAMESPACE" logs "$WORKER_POD")
