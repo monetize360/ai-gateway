@@ -9,9 +9,16 @@
 //
 // Each record gets its own key, so records spread across partitions by that id.
 //
-// After the produce window it waits until consumer group
-// mpilot-usage-rating-<tenant> reports lag 0 on that topic. The rating worker
-// commits that offset after it publishes the rated-transaction event.
+// -pipeline postpaid targets the postpaid path instead:
+//
+//	topic inference-usage-postpaid_<tenantID>
+//	group mpilot-postpaid-usage-rating-<tenant>
+//
+// After the produce window it waits until the rating consumer group
+// (mpilot-usage-rating-<tenant> for prepaid) reports lag 0 on that topic. The
+// rating worker commits that offset after it publishes the rated-transaction
+// event to Kafka. On the postpaid path that is the rated-transaction topic that
+// feeds ClickHouse; the ClickHouse insert itself is not part of the timing.
 package main
 
 import (
@@ -35,13 +42,24 @@ import (
 )
 
 const (
-	defaultTenantID   = "b6c04e38-02f4-4c44-8e2e-44d38f489575"
-	defaultOrgID      = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
-	serviceID         = "819f8277-ca26-4239-ae38-ea55d655946f"
-	billingAccount    = "koushik001"
-	topicPrefix       = "inference-usage"
-	ratingGroupPrefix = "mpilot-usage-rating"
+	defaultTenantID  = "b6c04e38-02f4-4c44-8e2e-44d38f489575"
+	defaultOrgID     = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
+	serviceID        = "819f8277-ca26-4239-ae38-ea55d655946f"
+	billingAccount   = "koushik001"
+	pipelinePrepaid  = "prepaid"
+	pipelinePostpaid = "postpaid"
 )
+
+// pipelineNames holds the topic prefix and rating group prefix of a usage pipeline.
+type pipelineNames struct {
+	topicPrefix       string
+	ratingGroupPrefix string
+}
+
+var pipelines = map[string]pipelineNames{
+	pipelinePrepaid:  {topicPrefix: "inference-usage", ratingGroupPrefix: "mpilot-usage-rating"},
+	pipelinePostpaid: {topicPrefix: "inference-usage-postpaid", ratingGroupPrefix: "mpilot-postpaid-usage-rating"},
+}
 
 func main() {
 	profile := flag.String("profile", "5k", "rps preset: 5k or 10k (ignored when -rps is set)")
@@ -49,7 +67,8 @@ func main() {
 	duration := flag.Duration("duration", 60*time.Second, "test duration")
 	brokers := flag.String("brokers", envOr("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"), "Kafka bootstrap servers")
 	tenantID := flag.String("tenant-id", envOr("TENANT_ID", defaultTenantID), "tenant id appended to the usage topic")
-	topicFlag := flag.String("topic", "", "topic override; default is inference-usage_<tenant-id>")
+	pipelineFlag := flag.String("pipeline", pipelinePrepaid, "usage pipeline to load: prepaid (inference-usage_<tenant>) or postpaid (inference-usage-postpaid_<tenant>)")
+	topicFlag := flag.String("topic", "", "topic override; default depends on -pipeline")
 	orgID := flag.String("org-id", envOr("ORGANIZATION_ID", defaultOrgID), "organizationId written on each usage record")
 	workers := flag.Int("c", 64, "producer goroutines")
 	statsEvery := flag.Duration("stats-every", time.Second, "CPU and memory sample interval")
@@ -80,6 +99,13 @@ func main() {
 		os.Exit(2)
 	}
 
+	pipelineName := strings.ToLower(strings.TrimSpace(*pipelineFlag))
+	names, knownPipeline := pipelines[pipelineName]
+	if !knownPipeline {
+		fmt.Fprintf(os.Stderr, "unknown -pipeline %q (use prepaid or postpaid)\n", *pipelineFlag)
+		os.Exit(2)
+	}
+
 	if cmd, hit := gatewayProcess(); hit {
 		fmt.Fprintf(os.Stderr, "refusing to start: a gateway process is running (%s). Stop it first. This test only produces to Kafka.\n", cmd)
 		os.Exit(3)
@@ -87,7 +113,7 @@ func main() {
 
 	topic := strings.TrimSpace(*topicFlag)
 	if topic == "" {
-		topic = topicPrefix + "_" + strings.TrimSpace(*tenantID)
+		topic = names.topicPrefix + "_" + strings.TrimSpace(*tenantID)
 	}
 
 	client, err := kgo.NewClient(
@@ -181,8 +207,8 @@ func main() {
 		}()
 	}
 
-	fmt.Printf("kafka-loadgen topic=%s key=loadgen-txn-<n> rps=%d duration=%s brokers=%s workers=%d\n",
-		topic, targetRPS, *duration, *brokers, *workers)
+	fmt.Printf("kafka-loadgen pipeline=%s topic=%s key=loadgen-txn-<n> rps=%d duration=%s brokers=%s workers=%d\n",
+		pipelineName, topic, targetRPS, *duration, *brokers, *workers)
 	fmt.Println("gateway is not used: no startup, no health check, no HTTP call")
 
 	start := time.Now()
@@ -212,7 +238,7 @@ func main() {
 				avgRPS = float64(totalOK) / elapsed
 			}
 
-			ratingGroup := ratingGroupPrefix + "-" + strings.TrimSpace(*tenantID)
+			ratingGroup := names.ratingGroupPrefix + "-" + strings.TrimSpace(*tenantID)
 			publish := publishResult{Status: "skipped"}
 			switch {
 			case *skipPublishWait:
@@ -228,6 +254,7 @@ func main() {
 			statsWG.Wait()
 
 			summary := map[string]any{
+				"pipeline":        pipelineName,
 				"topic":           topic,
 				"key":             "externalTransactionId",
 				"partitioner":     "sticky-key",

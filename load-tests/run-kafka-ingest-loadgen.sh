@@ -8,11 +8,17 @@
 #
 #   ./run-kafka-ingest-loadgen.sh --profile 5k --duration 60s
 #   ./run-kafka-ingest-loadgen.sh --profile 10k --duration 60s
+#   ./run-kafka-ingest-loadgen.sh --pipeline postpaid --profile 10k --duration 60s
 #   KAFKA_BOOTSTRAP_SERVERS=localhost:29092 ./run-kafka-ingest-loadgen.sh --profile 5k
 #
 # CPU and RSS are sampled once a second into kafka-ingest-loadgen-stats.csv,
 # including the wait after produce. Pass --watch java to also sample the MPilot
 # process. The gateway is refused if a bifrost process is already running.
+#
+# --pipeline postpaid produces to inference-usage-postpaid_<tenant> and waits on
+# group mpilot-postpaid-usage-rating-<tenant>. Lag 0 there means every event is
+# rated and its rated transaction is published to Kafka; the ClickHouse insert
+# that follows is not timed.
 #
 # After the produce window the script waits until consumer group
 # mpilot-usage-rating-<tenant> has lag 0 on the usage topic. That commit is
@@ -24,6 +30,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOADGEN_DIR="${SCRIPT_DIR}/kafka-ingest-loadgen"
 
+PIPELINE="prepaid"
 PROFILE="5k"
 DURATION="60s"
 BROKERS="${KAFKA_BOOTSTRAP_SERVERS:-localhost:29092}"
@@ -41,8 +48,10 @@ Standalone Kafka usage producer (no gateway).
 
   ./run-kafka-ingest-loadgen.sh --profile 5k --duration 60s
   ./run-kafka-ingest-loadgen.sh --profile 10k --duration 60s
+  ./run-kafka-ingest-loadgen.sh --pipeline postpaid --profile 10k --duration 60s
 
 Flags:
+  --pipeline NAME    prepaid (default) or postpaid
   --profile 5k|10k   target rate (default 5k). --rps overrides this.
   --rps N            explicit records per second
   --duration D       e.g. 60s (default 60s)
@@ -61,6 +70,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
+    --pipeline) PIPELINE="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
     --rps) RPS="$2"; shift 2 ;;
     --duration) DURATION="$2"; shift 2 ;;
@@ -79,6 +89,7 @@ export GOWORK=off
 cd "${LOADGEN_DIR}"
 
 args=(
+  -pipeline "${PIPELINE}"
   -profile "${PROFILE}"
   -duration "${DURATION}"
   -brokers "${BROKERS}"
