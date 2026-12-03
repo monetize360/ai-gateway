@@ -30,7 +30,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOADGEN_DIR="${SCRIPT_DIR}/kafka-ingest-loadgen"
 
-PIPELINE="prepaid"
+PIPELINE="postpaid"
 PROFILE="5k"
 DURATION="60s"
 BROKERS="${KAFKA_BOOTSTRAP_SERVERS:-localhost:29092}"
@@ -51,7 +51,7 @@ Standalone Kafka usage producer (no gateway).
   ./run-kafka-ingest-loadgen.sh --pipeline postpaid --profile 10k --duration 60s
 
 Flags:
-  --pipeline NAME    prepaid (default) or postpaid
+  --pipeline NAME    postpaid (default) or prepaid
   --profile 5k|10k   target rate (default 5k). --rps overrides this.
   --rps N            explicit records per second
   --duration D       e.g. 60s (default 60s)

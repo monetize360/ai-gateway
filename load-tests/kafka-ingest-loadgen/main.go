@@ -67,7 +67,7 @@ func main() {
 	duration := flag.Duration("duration", 60*time.Second, "test duration")
 	brokers := flag.String("brokers", envOr("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092"), "Kafka bootstrap servers")
 	tenantID := flag.String("tenant-id", envOr("TENANT_ID", defaultTenantID), "tenant id appended to the usage topic")
-	pipelineFlag := flag.String("pipeline", pipelinePrepaid, "usage pipeline to load: prepaid (inference-usage_<tenant>) or postpaid (inference-usage-postpaid_<tenant>)")
+	pipelineFlag := flag.String("pipeline", pipelinePostpaid, "usage pipeline to load: prepaid (inference-usage_<tenant>) or postpaid (inference-usage-postpaid_<tenant>)")
 	topicFlag := flag.String("topic", "", "topic override; default depends on -pipeline")
 	orgID := flag.String("org-id", envOr("ORGANIZATION_ID", defaultOrgID), "organizationId written on each usage record")
 	workers := flag.Int("c", 64, "producer goroutines")
