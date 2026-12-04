@@ -41,6 +41,10 @@ WATCH=""
 RPS=""
 PUBLISH_TIMEOUT="10m"
 SKIP_PUBLISH_WAIT=0
+TARGETS="${LOADGEN_TARGETS:-}"
+TARGETS_FILE="${LOADGEN_TARGETS_FILE:-}"
+SERVICE_ID="${SERVICE_ID:-}"
+BILLING_ACCOUNT_REF="${BILLING_ACCOUNT_REF:-}"
 
 usage() {
   cat <<'EOF'
@@ -49,6 +53,7 @@ Standalone Kafka usage producer (no gateway).
   ./run-kafka-ingest-loadgen.sh --profile 5k --duration 60s
   ./run-kafka-ingest-loadgen.sh --profile 10k --duration 60s
   ./run-kafka-ingest-loadgen.sh --pipeline postpaid --profile 10k --duration 60s
+  ./run-kafka-ingest-loadgen.sh --pipeline postpaid --targets-file targets.dev.txt --rps 1000 --duration 5s
 
 Flags:
   --pipeline NAME    postpaid (default) or prepaid
@@ -58,6 +63,11 @@ Flags:
   --brokers HOSTS    default localhost:29092 or KAFKA_BOOTSTRAP_SERVERS
   --tenant-id ID     default b6c04e38-02f4-4c44-8e2e-44d38f489575 (local tenant2)
   --org-id ID        organizationId on each record
+  --targets LIST     comma-separated serviceId:billingAccountRef (round-robin)
+  --targets-file F   file with one serviceId:billingAccountRef per line
+  --service-id ID    single service (ignored when --targets / --targets-file set)
+  --billing-account REF
+                     single billingAccountRef (ignored when targets set)
   --c N              producer goroutines (default 64)
   --watch SUBSTR     also sample matching process CPU/RSS (not the gateway)
   --publish-timeout D
@@ -77,6 +87,10 @@ while [[ $# -gt 0 ]]; do
     --brokers) BROKERS="$2"; shift 2 ;;
     --tenant-id) TENANT_ID="$2"; shift 2 ;;
     --org-id) ORG_ID="$2"; shift 2 ;;
+    --targets) TARGETS="$2"; shift 2 ;;
+    --targets-file) TARGETS_FILE="$2"; shift 2 ;;
+    --service-id) SERVICE_ID="$2"; shift 2 ;;
+    --billing-account) BILLING_ACCOUNT_REF="$2"; shift 2 ;;
     --c) WORKERS="$2"; shift 2 ;;
     --watch) WATCH="$2"; shift 2 ;;
     --publish-timeout) PUBLISH_TIMEOUT="$2"; shift 2 ;;
@@ -87,6 +101,11 @@ done
 
 export GOWORK=off
 cd "${LOADGEN_DIR}"
+
+# Resolve relative targets-file against the load-tests dir (script parent).
+if [[ -n "${TARGETS_FILE}" && "${TARGETS_FILE}" != /* ]]; then
+  TARGETS_FILE="${SCRIPT_DIR}/${TARGETS_FILE}"
+fi
 
 args=(
   -pipeline "${PIPELINE}"
@@ -104,6 +123,18 @@ if [[ "${SKIP_PUBLISH_WAIT}" == 1 ]]; then
 fi
 if [[ -n "${RPS}" ]]; then
   args+=(-rps "${RPS}")
+fi
+if [[ -n "${TARGETS}" ]]; then
+  args+=(-targets "${TARGETS}")
+fi
+if [[ -n "${TARGETS_FILE}" ]]; then
+  args+=(-targets-file "${TARGETS_FILE}")
+fi
+if [[ -n "${SERVICE_ID}" ]]; then
+  args+=(-service-id "${SERVICE_ID}")
+fi
+if [[ -n "${BILLING_ACCOUNT_REF}" ]]; then
+  args+=(-billing-account "${BILLING_ACCOUNT_REF}")
 fi
 
 exec go run . "${args[@]}"

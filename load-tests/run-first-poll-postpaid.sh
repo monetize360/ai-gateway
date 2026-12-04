@@ -30,6 +30,20 @@ RPS="${RPS:-20000}"
 DURATION="${DURATION:-20s}"
 WARMUP="${WARMUP:-8s}"
 PUBLISH_TIMEOUT="${PUBLISH_TIMEOUT:-10m}"
+# Multi service/account pairs for Dev postpaid (round-robin). Override with
+# LOADGEN_TARGETS / LOADGEN_TARGETS_FILE, or leave empty to use loadgen defaults.
+TARGETS="${LOADGEN_TARGETS:-}"
+TARGETS_FILE="${LOADGEN_TARGETS_FILE:-${SCRIPT_DIR}/targets.dev.txt}"
+if [[ ! -f "${TARGETS_FILE}" ]]; then
+  TARGETS_FILE=""
+fi
+
+loadgen_target_args=()
+if [[ -n "${TARGETS}" ]]; then
+  loadgen_target_args+=(--targets "${TARGETS}")
+elif [[ -n "${TARGETS_FILE}" ]]; then
+  loadgen_target_args+=(--targets-file "${TARGETS_FILE}")
+fi
 
 kubectl_exec() {
   local args=(-n "$WORKER_NAMESPACE" exec "$WORKER_POD")
@@ -42,7 +56,7 @@ kubectl_exec() {
 echo "warmup: ${RPS} rps for ${WARMUP}, worker stays running"
 KAFKA_BOOTSTRAP_SERVERS="$KAFKA_BOOTSTRAP_SERVERS" TENANT_ID="$TENANT_ID" ORGANIZATION_ID="$ORGANIZATION_ID" \
   "${SCRIPT_DIR}/run-kafka-ingest-loadgen.sh" --pipeline postpaid --rps "$RPS" --duration "$WARMUP" \
-  --c 256 --publish-timeout "$PUBLISH_TIMEOUT"
+  --c 256 --publish-timeout "$PUBLISH_TIMEOUT" "${loadgen_target_args[@]}"
 
 echo "freezing worker pid ${JAVA_PID}"
 kubectl_exec kill -STOP "$JAVA_PID"
@@ -50,7 +64,7 @@ kubectl_exec kill -STOP "$JAVA_PID"
 echo "producing ${RPS} rps for ${DURATION} while the worker is frozen"
 KAFKA_BOOTSTRAP_SERVERS="$KAFKA_BOOTSTRAP_SERVERS" TENANT_ID="$TENANT_ID" ORGANIZATION_ID="$ORGANIZATION_ID" \
   "${SCRIPT_DIR}/run-kafka-ingest-loadgen.sh" --pipeline postpaid --rps "$RPS" --duration "$DURATION" \
-  --c 256 --skip-publish-wait
+  --c 256 --skip-publish-wait "${loadgen_target_args[@]}"
 
 RESUME_AT="$(python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00","Z"))')"
 echo "resuming at ${RESUME_AT}"

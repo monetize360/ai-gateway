@@ -42,13 +42,19 @@ import (
 )
 
 const (
-	defaultTenantID  = "b6c04e38-02f4-4c44-8e2e-44d38f489575"
-	defaultOrgID     = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
-	serviceID        = "819f8277-ca26-4239-ae38-ea55d655946f"
-	billingAccount   = "koushik001"
-	pipelinePrepaid  = "prepaid"
-	pipelinePostpaid = "postpaid"
+	defaultTenantID       = "b6c04e38-02f4-4c44-8e2e-44d38f489575"
+	defaultOrgID          = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
+	defaultServiceID      = "819f8277-ca26-4239-ae38-ea55d655946f"
+	defaultBillingAccount = "koushik001"
+	pipelinePrepaid       = "prepaid"
+	pipelinePostpaid      = "postpaid"
 )
+
+// usageTarget is one serviceId + billingAccountRef pair written onto usage events.
+type usageTarget struct {
+	ServiceID         string `json:"serviceId"`
+	BillingAccountRef string `json:"billingAccountRef"`
+}
 
 // pipelineNames holds the topic prefix and rating group prefix of a usage pipeline.
 type pipelineNames struct {
@@ -70,6 +76,10 @@ func main() {
 	pipelineFlag := flag.String("pipeline", pipelinePostpaid, "usage pipeline to load: prepaid (inference-usage_<tenant>) or postpaid (inference-usage-postpaid_<tenant>)")
 	topicFlag := flag.String("topic", "", "topic override; default depends on -pipeline")
 	orgID := flag.String("org-id", envOr("ORGANIZATION_ID", defaultOrgID), "organizationId written on each usage record")
+	serviceIDFlag := flag.String("service-id", envOr("SERVICE_ID", defaultServiceID), "single serviceId when -targets is empty")
+	billingAccountFlag := flag.String("billing-account", envOr("BILLING_ACCOUNT_REF", defaultBillingAccount), "single billingAccountRef when -targets is empty")
+	targetsFlag := flag.String("targets", envOr("LOADGEN_TARGETS", ""), "comma-separated serviceId:billingAccountRef pairs (round-robin). Overrides -service-id/-billing-account")
+	targetsFile := flag.String("targets-file", envOr("LOADGEN_TARGETS_FILE", ""), "file with one serviceId:billingAccountRef (or serviceId<whitespace>account) per line")
 	workers := flag.Int("c", 64, "producer goroutines")
 	statsEvery := flag.Duration("stats-every", time.Second, "CPU and memory sample interval")
 	statsOut := flag.String("stats-out", "kafka-ingest-loadgen-stats.csv", "CSV path for CPU and memory samples")
@@ -114,6 +124,12 @@ func main() {
 	topic := strings.TrimSpace(*topicFlag)
 	if topic == "" {
 		topic = names.topicPrefix + "_" + strings.TrimSpace(*tenantID)
+	}
+
+	targets, err := resolveUsageTargets(*targetsFlag, *targetsFile, *serviceIDFlag, *billingAccountFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "targets: %v\n", err)
+		os.Exit(2)
 	}
 
 	client, err := kgo.NewClient(
@@ -187,8 +203,10 @@ func main() {
 				if err := limiter.Wait(ctx); err != nil {
 					return
 				}
-				txnID := fmt.Sprintf("loadgen-txn-%d", seq.Add(1))
-				payload := usagePayload(org, txnID)
+				n := seq.Add(1)
+				txnID := fmt.Sprintf("loadgen-txn-%d", n)
+				target := targets[(n-1)%uint64(len(targets))]
+				payload := usagePayload(org, txnID, target)
 				start := time.Now()
 				client.Produce(context.Background(), &kgo.Record{
 					Topic: topic,
@@ -207,8 +225,11 @@ func main() {
 		}()
 	}
 
-	fmt.Printf("kafka-loadgen pipeline=%s topic=%s key=loadgen-txn-<n> rps=%d duration=%s brokers=%s workers=%d\n",
-		pipelineName, topic, targetRPS, *duration, *brokers, *workers)
+	fmt.Printf("kafka-loadgen pipeline=%s topic=%s key=loadgen-txn-<n> rps=%d duration=%s brokers=%s workers=%d targets=%d\n",
+		pipelineName, topic, targetRPS, *duration, *brokers, *workers, len(targets))
+	for i, t := range targets {
+		fmt.Printf("  target[%d] serviceId=%s billingAccountRef=%s\n", i, t.ServiceID, t.BillingAccountRef)
+	}
 	fmt.Println("gateway is not used: no startup, no health check, no HTTP call")
 
 	start := time.Now()
@@ -261,6 +282,7 @@ func main() {
 				"tenant_id":       *tenantID,
 				"brokers":         *brokers,
 				"rating_group":    ratingGroup,
+				"targets":         targets,
 				"duration_sec":    elapsed,
 				"produce_done_at": produceDone.UTC().Format(time.RFC3339),
 				"ok":              totalOK,
@@ -411,13 +433,13 @@ func ratingTopicLag(lags kadm.DescribedGroupLags, group, topic string) (int64, s
 	return sum, "waiting", nil
 }
 
-func usagePayload(orgID, txnID string) []byte {
+func usagePayload(orgID, txnID string, target usageTarget) []byte {
 	msg := map[string]any{
 		"organizationId":        orgID,
 		"externalTransactionId": txnID,
-		"serviceId":             serviceID,
+		"serviceId":             target.ServiceID,
 		"eventTimestamp":        time.Now().UTC().Format(time.RFC3339Nano),
-		"billingAccountRef":     billingAccount,
+		"billingAccountRef":     target.BillingAccountRef,
 		"dimensions": map[string]string{
 			"model":              "moonshotai/Kimi-VL-A3B-Thinking",
 			"ttft_ms":            "882",
@@ -434,6 +456,81 @@ func usagePayload(orgID, txnID string) []byte {
 		return []byte(`{}`)
 	}
 	return b
+}
+
+func resolveUsageTargets(targetsCSV, targetsFilePath, serviceID, billingAccount string) ([]usageTarget, error) {
+	raw := strings.TrimSpace(targetsCSV)
+	if raw == "" && strings.TrimSpace(targetsFilePath) != "" {
+		data, err := os.ReadFile(targetsFilePath)
+		if err != nil {
+			return nil, fmt.Errorf("read targets file: %w", err)
+		}
+		raw = string(data)
+	}
+	if strings.TrimSpace(raw) != "" {
+		targets, err := parseUsageTargets(raw)
+		if err != nil {
+			return nil, err
+		}
+		if len(targets) == 0 {
+			return nil, fmt.Errorf("no targets parsed from -targets / -targets-file")
+		}
+		return targets, nil
+	}
+	serviceID = strings.TrimSpace(serviceID)
+	billingAccount = strings.TrimSpace(billingAccount)
+	if serviceID == "" || billingAccount == "" {
+		return nil, fmt.Errorf("serviceId and billingAccountRef are required")
+	}
+	return []usageTarget{{ServiceID: serviceID, BillingAccountRef: billingAccount}}, nil
+}
+
+// parseUsageTargets accepts comma-separated pairs and/or newline-separated lines.
+// Each pair is serviceId:billingAccountRef or "serviceId billingAccountRef".
+func parseUsageTargets(raw string) ([]usageTarget, error) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	var chunks []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, part := range strings.Split(line, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				chunks = append(chunks, part)
+			}
+		}
+	}
+	out := make([]usageTarget, 0, len(chunks))
+	for _, chunk := range chunks {
+		serviceID, account, err := splitTargetPair(chunk)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, usageTarget{ServiceID: serviceID, BillingAccountRef: account})
+	}
+	return out, nil
+}
+
+func splitTargetPair(chunk string) (string, string, error) {
+	chunk = strings.TrimSpace(chunk)
+	if chunk == "" {
+		return "", "", fmt.Errorf("empty target pair")
+	}
+	if i := strings.IndexByte(chunk, ':'); i >= 0 {
+		serviceID := strings.TrimSpace(chunk[:i])
+		account := strings.TrimSpace(chunk[i+1:])
+		if serviceID == "" || account == "" {
+			return "", "", fmt.Errorf("invalid target %q (want serviceId:billingAccountRef)", chunk)
+		}
+		return serviceID, account, nil
+	}
+	fields := strings.Fields(chunk)
+	if len(fields) != 2 {
+		return "", "", fmt.Errorf("invalid target %q (want serviceId:billingAccountRef)", chunk)
+	}
+	return fields[0], fields[1], nil
 }
 
 type procSample struct {
