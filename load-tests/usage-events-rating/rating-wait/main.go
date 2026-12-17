@@ -10,8 +10,7 @@
 //	                    Postgres, so this is when the last rated event is saved. It is checked
 //	                    only after lag 0, when nothing more is being enqueued.
 //
-// -skip-lag waits for the journal alone. The run script uses it after the warmup, so backlog
-// left over from the warmup is not counted in the timed run.
+// -skip-lag waits for the journal alone, without waiting for rating lag 0 first.
 //
 // Topic and group follow the worker's naming: {topic-prefix}_{tenantID} and
 // {rating-group-prefix}-{tenantID}, read from the worker's own variables

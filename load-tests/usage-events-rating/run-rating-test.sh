@@ -12,10 +12,10 @@
 #                      until the Redis charge journal (pending and claimed batches) is empty,
 #                      which means the drain job wrote the last rated event.
 #
-# Flow: warm up (the worker keeps running), wait for the warmup journal to drain, note START_AT,
-# load the tenant usage topic {topic-prefix}_{tenantId} (default usage_events_<tenantId>) while
-# the worker rates it, wait for rating group {rating-group-prefix}-{tenantId} to reach lag 0, wait
-# for the journal to drain, then read RATING_TIMING from the worker log. The worker is never
+# Flow: note START_AT, load the tenant usage topic {topic-prefix}_{tenantId} (default
+# usage_events_<tenantId>) while the worker rates it, wait for rating group
+# {rating-group-prefix}-{tenantId} to reach lag 0, wait for the journal to drain, then read
+# RATING_TIMING from the worker log. The worker is never
 # stopped or paused, so nothing here needs permission to debug or signal the worker pod.
 #
 # The worker must already be running with APP_RATING_LOAD_TEST_TIMING=true.
@@ -41,7 +41,7 @@
 #           KAFKA_USAGE_TOPIC_PREFIX and KAFKA_USAGE_RATING_GROUP_PREFIX (the worker's
 #           topic and group prefixes), JOURNALS=rated_event,wallet_line_item (default rated_event),
 #           WORKER_CONTAINER (default mpilot-worker), LOG_FILE, DRAIN_TIMEOUT=10m,
-#           RATING_TIMEOUT=10m (rating lag wait), RPS, DURATION, WARMUP.
+#           RATING_TIMEOUT=10m (rating lag wait), RPS, DURATION.
 
 set -euo pipefail
 
@@ -58,7 +58,6 @@ export KAFKA_BOOTSTRAP_SERVERS
 WORKER_CONTAINER="${WORKER_CONTAINER:-mpilot-worker}"
 RPS="${RPS:-20000}"
 DURATION="${DURATION:-20s}"
-WARMUP="${WARMUP:-8s}"
 RATING_TIMEOUT="${RATING_TIMEOUT:-10m}"
 DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-10m}"
 JOURNALS="${JOURNALS:-rated_event}"
@@ -72,14 +71,6 @@ POLLER_DIR="$(mktemp -d)"
 trap 'rm -rf "$POLLER_DIR"' EXIT
 POLLER="${POLLER_DIR}/rating-wait"
 (cd "${SCRIPT_DIR}/rating-wait" && GOWORK=off go build -o "$POLLER" .)
-
-echo "warmup: ${RPS} rps for ${WARMUP}"
-"${SCRIPT_DIR}/run-loadgen.sh" --rps "$RPS" --duration "$WARMUP" --c 256 --rating-timeout "$RATING_TIMEOUT"
-
-# The warmup events are rated by now, but their journal entries may still be waiting to be saved.
-# Let them drain so they do not count towards the measured run.
-echo "waiting for the warmup journal to drain"
-"$POLLER" -skip-lag -journals "$JOURNALS" -drain-timeout "$DRAIN_TIMEOUT" >/dev/null
 
 # The clock starts here, as the command that inserts the events starts.
 START_AT="$(utc_now)"
