@@ -16,9 +16,10 @@
 //
 // After the produce window it waits until the rating consumer group
 // (mpilot-usage-rating-<tenant> for prepaid) reports lag 0 on that topic. The
-// rating worker commits that offset after it publishes the rated-transaction
-// event to Kafka. On the postpaid path that is the rated-transaction topic that
-// feeds ClickHouse; the ClickHouse insert itself is not part of the timing.
+// rating worker commits that offset after the batch is rated, the Redis debit
+// is done, and the charge journal entry and balance update are published. On
+// the postpaid path, saving the rated events from the journal is not part of
+// the timing; run-first-poll-postpaid.sh polls the journal for that.
 package main
 
 import (
@@ -42,12 +43,12 @@ import (
 )
 
 const (
-	defaultTenantID  = "b6c04e38-02f4-4c44-8e2e-44d38f489575"
-	defaultOrgID     = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
-	serviceID        = "819f8277-ca26-4239-ae38-ea55d655946f"
-	billingAccount   = "koushik001"
-	pipelinePrepaid  = "prepaid"
-	pipelinePostpaid = "postpaid"
+	defaultTenantID          = "7dc47c63-0083-4974-9415-77c018fb3df1"
+	defaultOrgID             = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
+	defaultServiceID         = "2738fd84-b49f-4e8a-ade1-4b5ec6eb0e9b"
+	defaultBillingAccountRef = "Org22"
+	pipelinePrepaid          = "prepaid"
+	pipelinePostpaid         = "postpaid"
 )
 
 // pipelineNames holds the topic prefix and rating group prefix of a usage pipeline.
@@ -70,6 +71,8 @@ func main() {
 	pipelineFlag := flag.String("pipeline", pipelinePrepaid, "usage pipeline to load: prepaid (inference-usage_<tenant>) or postpaid (inference-usage-postpaid_<tenant>)")
 	topicFlag := flag.String("topic", "", "topic override; default depends on -pipeline")
 	orgID := flag.String("org-id", envOr("ORGANIZATION_ID", defaultOrgID), "organizationId written on each usage record")
+	serviceID := flag.String("service-id", envOr("SERVICE_ID", defaultServiceID), "serviceId written on each usage record")
+	billingAccountRef := flag.String("billing-account-ref", envOr("BILLING_ACCOUNT_REF", defaultBillingAccountRef), "billingAccountRef written on each usage record")
 	workers := flag.Int("c", 64, "producer goroutines")
 	statsEvery := flag.Duration("stats-every", time.Second, "CPU and memory sample interval")
 	statsOut := flag.String("stats-out", "kafka-ingest-loadgen-stats.csv", "CSV path for CPU and memory samples")
@@ -176,7 +179,15 @@ func main() {
 		seq      atomic.Uint64
 		firstErr atomic.Pointer[produceErrHolder]
 	)
-	org := strings.TrimSpace(*orgID)
+	target := usageTarget{
+		organizationID:    strings.TrimSpace(*orgID),
+		serviceID:         strings.TrimSpace(*serviceID),
+		billingAccountRef: strings.TrimSpace(*billingAccountRef),
+	}
+	if target.serviceID == "" || target.billingAccountRef == "" {
+		fmt.Fprintln(os.Stderr, "-service-id and -billing-account-ref must not be empty")
+		os.Exit(2)
+	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < *workers; i++ {
@@ -188,7 +199,7 @@ func main() {
 					return
 				}
 				txnID := fmt.Sprintf("loadgen-txn-%d", seq.Add(1))
-				payload := usagePayload(org, txnID)
+				payload := usagePayload(target, txnID)
 				start := time.Now()
 				client.Produce(context.Background(), &kgo.Record{
 					Topic: topic,
@@ -322,8 +333,9 @@ type publishResult struct {
 }
 
 // waitForRatingPublish polls the rating consumer group until every partition of
-// topic has lag 0. That commit happens after the rating worker publishes the
-// rated-transaction event, so lag 0 is the publish-event step finishing.
+// topic has lag 0. That commit happens after the rating worker finished the
+// Redis debit and published the journal entry and balance update, so lag 0 is
+// the rating step finishing.
 func waitForRatingPublish(client *kgo.Client, group, topic string, produceDone time.Time, timeout time.Duration) publishResult {
 	adm := kadm.NewClient(client)
 	deadline := time.Now().Add(timeout)
@@ -411,13 +423,20 @@ func ratingTopicLag(lags kadm.DescribedGroupLags, group, topic string) (int64, s
 	return sum, "waiting", nil
 }
 
-func usagePayload(orgID, txnID string) []byte {
+// usageTarget identifies whom every generated usage record is billed to.
+type usageTarget struct {
+	organizationID    string
+	serviceID         string
+	billingAccountRef string
+}
+
+func usagePayload(target usageTarget, txnID string) []byte {
 	msg := map[string]any{
-		"organizationId":        orgID,
+		"organizationId":        target.organizationID,
 		"externalTransactionId": txnID,
-		"serviceId":             serviceID,
+		"serviceId":             target.serviceID,
 		"eventTimestamp":        time.Now().UTC().Format(time.RFC3339Nano),
-		"billingAccountRef":     billingAccount,
+		"billingAccountRef":     target.billingAccountRef,
 		"dimensions": map[string]string{
 			"model":              "moonshotai/Kimi-VL-A3B-Thinking",
 			"ttft_ms":            "882",

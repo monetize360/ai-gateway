@@ -17,8 +17,9 @@
 #
 # --pipeline postpaid produces to inference-usage-postpaid_<tenant> and waits on
 # group mpilot-postpaid-usage-rating-<tenant>. Lag 0 there means every event is
-# rated and its rated transaction is published to Kafka; the ClickHouse insert
-# that follows is not timed.
+# rated: the Redis debit, the charge journal entry and the balance publish are
+# done and the offsets are committed. Saving the rated events from the journal
+# is not timed here; run-first-poll-postpaid.sh polls the journal for that.
 #
 # After the produce window the script waits until consumer group
 # mpilot-usage-rating-<tenant> has lag 0 on the usage topic. That commit is
@@ -34,8 +35,10 @@ PIPELINE="prepaid"
 PROFILE="5k"
 DURATION="60s"
 BROKERS="${KAFKA_BOOTSTRAP_SERVERS:-localhost:29092}"
-TENANT_ID="${TENANT_ID:-b6c04e38-02f4-4c44-8e2e-44d38f489575}"
+TENANT_ID="${TENANT_ID:-7dc47c63-0083-4974-9415-77c018fb3df1}"
 ORG_ID="${ORGANIZATION_ID:-5c84e8ca-68c0-454f-83dd-7e995e7704e5}"
+SERVICE_ID="${SERVICE_ID:-2738fd84-b49f-4e8a-ade1-4b5ec6eb0e9b}"
+BILLING_ACCOUNT_REF="${BILLING_ACCOUNT_REF:-Org22}"
 WORKERS="64"
 WATCH=""
 RPS=""
@@ -56,8 +59,13 @@ Flags:
   --rps N            explicit records per second
   --duration D       e.g. 60s (default 60s)
   --brokers HOSTS    default localhost:29092 or KAFKA_BOOTSTRAP_SERVERS
-  --tenant-id ID     default b6c04e38-02f4-4c44-8e2e-44d38f489575 (local tenant2)
+  --tenant-id ID     default 7dc47c63-0083-4974-9415-77c018fb3df1
   --org-id ID        organizationId on each record
+  --service-id ID    serviceId on each record (env SERVICE_ID,
+                     default 2738fd84-b49f-4e8a-ade1-4b5ec6eb0e9b)
+  --billing-account-ref REF
+                     billingAccountRef on each record (env BILLING_ACCOUNT_REF,
+                     default Org22)
   --c N              producer goroutines (default 64)
   --watch SUBSTR     also sample matching process CPU/RSS (not the gateway)
   --publish-timeout D
@@ -77,6 +85,8 @@ while [[ $# -gt 0 ]]; do
     --brokers) BROKERS="$2"; shift 2 ;;
     --tenant-id) TENANT_ID="$2"; shift 2 ;;
     --org-id) ORG_ID="$2"; shift 2 ;;
+    --service-id) SERVICE_ID="$2"; shift 2 ;;
+    --billing-account-ref) BILLING_ACCOUNT_REF="$2"; shift 2 ;;
     --c) WORKERS="$2"; shift 2 ;;
     --watch) WATCH="$2"; shift 2 ;;
     --publish-timeout) PUBLISH_TIMEOUT="$2"; shift 2 ;;
@@ -95,6 +105,8 @@ args=(
   -brokers "${BROKERS}"
   -tenant-id "${TENANT_ID}"
   -org-id "${ORG_ID}"
+  -service-id "${SERVICE_ID}"
+  -billing-account-ref "${BILLING_ACCOUNT_REF}"
   -c "${WORKERS}"
   -watch "${WATCH}"
   -publish-timeout "${PUBLISH_TIMEOUT}"
