@@ -44,7 +44,7 @@ import (
 
 const (
 	defaultTenantID          = "7dc47c63-0083-4974-9415-77c018fb3df1"
-	defaultOrgID             = "5c84e8ca-68c0-454f-83dd-7e995e7704e5"
+	defaultOrgID             = "39bb8703-ea0c-4d79-a3fb-eefc6448249f"
 	defaultServiceID         = "2738fd84-b49f-4e8a-ade1-4b5ec6eb0e9b"
 	defaultBillingAccountRef = "Org22"
 	pipelinePrepaid          = "prepaid"
