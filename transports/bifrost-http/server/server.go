@@ -25,6 +25,7 @@ import (
 	dynamicPlugins "github.com/maximhq/bifrost/framework/plugins"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
+	"github.com/maximhq/bifrost/plugins/billingreservation"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/plugins/prompts"
@@ -1717,6 +1718,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		if govPlugin, govErr := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName); govErr == nil {
 			govPlugin.SetUsageEventPublisher(s.KafkaIngestHandler.UsagePublisher())
 			logger.Info("governance InferenceUsage kafka publisher wired")
+		}
+		if reservationPlugin, reservationErr := lib.FindPluginAs[*billingreservation.Plugin](s.Config, billingreservation.PluginName); reservationErr == nil {
+			reservationPlugin.SetBalanceEventPublisher(s.KafkaIngestHandler.UsagePublisher())
+			logger.Info("billing reservation balance-update kafka publisher wired")
 		}
 		if len(s.Config.TenantStore.AdminJWTKey) > 0 {
 			ingestAuth := handlers.NewIngestAuthMiddleware(s.Config.TenantStore.AdminJWTKey)

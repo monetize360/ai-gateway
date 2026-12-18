@@ -55,6 +55,11 @@ type LocalGovernanceStore struct {
 	// (0 when the store was loaded from Postgres only).
 	redisVersion atomic.Int64
 
+	// redisBalances is true while MPilot keeps this tenant's wallet balances and budget spend in
+	// Redis. Spend and balances then come from the Redis envelopes, Postgres is never read for
+	// them, and spend resets are left to MPilot rating (which also writes the ledger).
+	redisBalances atomic.Bool
+
 	// spendMu serializes every write of BudgetUsage spend from the database
 	// (full loads, Redis applies, and the periodic spend refresh) so an older
 	// full read can never overwrite newer spend. spendWatermark is the start
@@ -385,14 +390,22 @@ type governanceSupplementalRows struct {
 // loadSupplementalFromDatabase reads the rows a Redis snapshot does not carry.
 // It returns an empty, not-loaded set when the store has no database.
 func (gs *LocalGovernanceStore) loadSupplementalFromDatabase(ctx context.Context) (*governanceSupplementalRows, error) {
+	return gs.loadSupplementalFromDatabaseFor(ctx, false)
+}
+
+// loadSupplementalFromDatabaseFor is loadSupplementalFromDatabase that can leave out budget usages,
+// which a tenant on Redis balances takes from the Redis snapshot instead of Postgres.
+func (gs *LocalGovernanceStore) loadSupplementalFromDatabaseFor(ctx context.Context, liveBalances bool) (*governanceSupplementalRows, error) {
 	rows := &governanceSupplementalRows{}
 	if gs.configStore == nil {
 		return rows, nil
 	}
 	rows.readStartedAt = time.Now().UTC()
 	var err error
-	if rows.budgetUsages, err = gs.configStore.GetBudgetUsages(ctx); err != nil {
-		return nil, fmt.Errorf("failed to load budget usages: %w", err)
+	if !liveBalances {
+		if rows.budgetUsages, err = gs.configStore.GetBudgetUsages(ctx); err != nil {
+			return nil, fmt.Errorf("failed to load budget usages: %w", err)
+		}
 	}
 	if rows.userOrgUnits, err = gs.configStore.GetUserOrgUnits(ctx); err != nil {
 		return nil, fmt.Errorf("failed to load user org units: %w", err)
@@ -490,9 +503,10 @@ func (gs *LocalGovernanceStore) ReplaceFromRedisSnapshot(ctx context.Context, sn
 		supplemental = gs.currentSupplementalRows()
 	}
 	budgetUsages := snapshot.BudgetUsages
-	if supplemental.loaded {
+	if supplemental.loaded && !snapshot.LiveBalances {
 		budgetUsages = supplemental.budgetUsages
 	}
+	gs.redisBalances.Store(snapshot.LiveBalances)
 	gs.spendMu.Lock()
 	defer gs.spendMu.Unlock()
 	gs.rebuildInMemoryStructures(
@@ -522,6 +536,11 @@ func (gs *LocalGovernanceStore) ReplaceFromRedisSnapshot(ctx context.Context, sn
 		gs.replaceAlertCache(supplemental.alertThresholds, supplemental.alertNotifications)
 		gs.loadModelCards(ctx)
 		gs.spendWatermark = supplemental.readStartedAt
+		if snapshot.LiveBalances {
+			// Spend is never read from Postgres for this tenant; if it falls back to Postgres
+			// balances later, the first spend refresh must be a full read.
+			gs.spendWatermark = time.Time{}
+		}
 	} else {
 		// Spend came from Redis and may be stale: the next spend refresh
 		// does a full database read.
@@ -2461,11 +2480,17 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetUsagesInMemory(ctx context.Con
 	return snapshots
 }
 
-// ResetExpiredBudgetUsages persists BudgetUsage resets and appends a budgetusage_ledger row for
+// ResetExpiredBudgetUsages persists BudgetUsage resets (none for a tenant on Redis balances) and appends a budgetusage_ledger row for
 // each completed period. The UPDATE is guarded on last_reset so that when several gateway nodes
 // detect the same expiry only one of them writes the ledger entry.
 func (gs *LocalGovernanceStore) ResetExpiredBudgetUsages(ctx context.Context, snapshots []BudgetUsageResetSnapshot) error {
 	if len(snapshots) == 0 || gs.configStore == nil {
+		return nil
+	}
+	if gs.redisBalances.Load() {
+		// MPilot rating resets the period in Redis with the first charge after it ends, and the
+		// balance engine writes the Postgres row and the ledger entry. The in-memory reset above
+		// only keeps this node from enforcing an expired period's spend.
 		return nil
 	}
 	if err := gs.configStore.ExecuteTransaction(ctx, func(tx *gorm.DB) error {

@@ -42,17 +42,24 @@ type TenantStoreFileConfig struct {
 // governance plugin. Sensitive values support the same environment expansion as
 // other Bifrost configuration fields when they are converted by the plugin.
 type GovernanceCacheFileConfig struct {
-	Enabled          bool   `json:"enabled"`
-	Address          string `json:"address"`
-	Username         string `json:"username,omitempty"`
-	Password         string `json:"password,omitempty"`
-	Database         int    `json:"database,omitempty"`
-	TLS              bool   `json:"tls,omitempty"`
-	KeyPrefix        string `json:"key_prefix,omitempty"`
-	Channel          string `json:"channel,omitempty"`
-	LRUCapacity      int    `json:"lru_capacity,omitempty"`
-	LRUTTLSeconds    int    `json:"lru_ttl_seconds,omitempty"`
+	Enabled       bool   `json:"enabled"`
+	Address       string `json:"address"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	Database      int    `json:"database,omitempty"`
+	TLS           bool   `json:"tls,omitempty"`
+	KeyPrefix     string `json:"key_prefix,omitempty"`
+	Channel       string `json:"channel,omitempty"`
+	LRUCapacity   int    `json:"lru_capacity,omitempty"`
+	LRUTTLSeconds int    `json:"lru_ttl_seconds,omitempty"`
+	// BalanceKeyPrefix is MPilot's live balance namespace (default "mpilot:balance").
+	BalanceKeyPrefix string `json:"balance_key_prefix,omitempty"`
 	ConnectTimeoutMS int    `json:"connect_timeout_ms,omitempty"`
+	// Cluster connects with a Redis Cluster client; address is then a comma separated seed node list.
+	Cluster bool `json:"cluster,omitempty"`
+	// TenantHashTag reads governance keys as "<prefix>:tenant:{<tenant>}:...". It must match MPilot's
+	// app.ai-gateway.governance-cache.hash-tag-enabled.
+	TenantHashTag bool `json:"tenant_hash_tag,omitempty"`
 }
 
 // TenantStoreGlobalPostgresFile holds plain-string postgres settings for the global DB.
