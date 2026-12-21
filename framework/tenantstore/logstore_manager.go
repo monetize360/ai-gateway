@@ -80,7 +80,7 @@ func (m *TenantLogStoreManager) SyncTenantsFromGlobalDB(ctx context.Context) err
 	if m == nil || m.globalDB == nil {
 		return nil
 	}
-	tenantDSNs, err := m.globalDB.GetAllTenants(ctx)
+	activeTenants, err := m.globalDB.GetActiveTenantIDs(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load tenants for log store sync: %w", err)
 	}
@@ -91,7 +91,7 @@ func (m *TenantLogStoreManager) SyncTenantsFromGlobalDB(ctx context.Context) err
 		store logstore.LogStore
 	}
 	for tenantID, entry := range m.stores {
-		if _, active := tenantDSNs[tenantID]; !active {
+		if _, active := activeTenants[tenantID]; !active {
 			toEvict = append(toEvict, struct {
 				id    string
 				store logstore.LogStore

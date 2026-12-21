@@ -31,6 +31,11 @@ type TenantStoreFileConfig struct {
 	// AdminJWTPublicKey is the MPilot admin API RSA public key (jwt.key.public).
 	// When set, tenant admin routes accept Bearer tokens that carry only tenantId.
 	AdminJWTPublicKey string `json:"admin_jwt_public_key,omitempty"`
+	// EncryptionPassword and EncryptionSalt are the MPilot encryption.password and encryption.salt
+	// values (ENCRYPTION_PASSWORD / ENCRYPTION_SALT) that encrypt tenants.db_password. Use env.* references.
+	// Required only when tenant db_password values are encrypted.
+	EncryptionPassword string `json:"encryption_password,omitempty"`
+	EncryptionSalt     string `json:"encryption_salt,omitempty"`
 }
 
 // GovernanceCacheFileConfig configures the shared L2 Redis cache used by the
@@ -129,7 +134,11 @@ func InitTenantStore(
 			globalCfg.ConnMaxLifetime = durationFromPositiveSeconds(cfg.ConnMaxLifetimeSeconds)
 		}
 	}
-	globalDB, err := tenantstore.NewGlobalDB(ctx, globalCfg, logger)
+	passwordDecryptor, err := newTenantDBPasswordDecryptor(cfg.EncryptionPassword, cfg.EncryptionSalt)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tenant_store encryption settings: %w", err)
+	}
+	globalDB, err := tenantstore.NewGlobalDB(ctx, globalCfg, passwordDecryptor, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialise global tenant DB: %w", err)
 	}
@@ -149,6 +158,39 @@ func InitTenantStore(
 
 	logger.Info("multi-tenant mode enabled")
 	return holder, nil
+}
+
+func newTenantDBPasswordDecryptor(rawPassword, rawSalt string) (*tenantstore.DBPasswordDecryptor, error) {
+	rawPassword = strings.TrimSpace(rawPassword)
+	rawSalt = strings.TrimSpace(rawSalt)
+	if rawPassword == "" && rawSalt == "" {
+		return tenantstore.NewDBPasswordDecryptor("", "")
+	}
+	if rawPassword == "" || rawSalt == "" {
+		return nil, fmt.Errorf("encryption_password and encryption_salt must both be set")
+	}
+
+	resolvedPassword, err := resolveRequiredTenantSecret("encryption_password", rawPassword)
+	if err != nil {
+		return nil, err
+	}
+	resolvedSalt, err := resolveRequiredTenantSecret("encryption_salt", rawSalt)
+	if err != nil {
+		return nil, err
+	}
+	return tenantstore.NewDBPasswordDecryptor(resolvedPassword, resolvedSalt)
+}
+
+func resolveRequiredTenantSecret(fieldName, rawValue string) (string, error) {
+	envVar := schemas.NewEnvVar(rawValue)
+	value := envVar.GetValue()
+	if value != "" {
+		return value, nil
+	}
+	if envVar.FromEnv {
+		return "", fmt.Errorf("%s references %s, which is unset or empty", fieldName, envVar.EnvVar)
+	}
+	return "", fmt.Errorf("%s resolved to an empty value", fieldName)
 }
 
 func postgresConfigFromFile(cfg *TenantStoreGlobalPostgresFile) *tenantstore.PostgresConfig {

@@ -993,6 +993,14 @@
         "admin_jwt_public_key": {
           "type": "string",
           "description": "Base64-encoded RSA public key for admin tokens carrying only tenantId"
+        },
+        "encryption_password": {
+          "type": "string",
+          "description": "MPilot encryption.password used to decrypt encrypted tenants.db_password values. Use an env.* reference. Must be set together with encryption_salt."
+        },
+        "encryption_salt": {
+          "type": "string",
+          "description": "MPilot encryption.salt used to decrypt encrypted tenants.db_password values. Use an env.* reference. Must be set together with encryption_password."
         }
       },
       "required": ["enabled", "governance_cache"],
