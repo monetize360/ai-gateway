@@ -109,10 +109,10 @@ func (m *TenantDBManager) ListTenantIDs() []string {
 }
 
 // SyncTenantsFromGlobalDB closes pools for tenants that have been soft-deleted
-// (no longer returned by GetAllTenants). It does not open pools for new tenants;
+// (no longer returned by GetActiveTenantIDs). It does not open pools for new tenants;
 // those are created on demand by GetStore.
 func (m *TenantDBManager) SyncTenantsFromGlobalDB(ctx context.Context) error {
-	tenantDSNs, err := m.globalDB.GetAllTenants(ctx)
+	activeTenants, err := m.globalDB.GetActiveTenantIDs(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load tenants from global DB: %w", err)
 	}
@@ -123,7 +123,7 @@ func (m *TenantDBManager) SyncTenantsFromGlobalDB(ctx context.Context) error {
 		store configstore.ConfigStore
 	}
 	for tenantID, entry := range m.stores {
-		if _, active := tenantDSNs[tenantID]; !active {
+		if _, active := activeTenants[tenantID]; !active {
 			toEvict = append(toEvict, struct {
 				id    string
 				store configstore.ConfigStore

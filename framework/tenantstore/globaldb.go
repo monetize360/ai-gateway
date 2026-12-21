@@ -96,6 +96,25 @@ func NewGlobalDB(ctx context.Context, cfg *PostgresConfig, passwordDecryptor *DB
 	return &GlobalDB{db: db, globalCfg: cfg, passwordDecryptor: passwordDecryptor, logger: logger}, nil
 }
 
+// GetActiveTenantIDs returns the set of non-deleted tenant IDs from the tenants table.
+// It queries only the id column and does not parse db_url or decrypt db_password, so
+// credential decryption failures cannot falsely mark live tenants as soft-deleted.
+func (g *GlobalDB) GetActiveTenantIDs(ctx context.Context) (map[string]struct{}, error) {
+	var ids []string
+	if err := g.db.WithContext(ctx).
+		Table("tenants").
+		Where("deleted = ?", false).
+		Pluck("id::text", &ids).Error; err != nil {
+		return nil, fmt.Errorf("failed to query active tenant IDs: %w", err)
+	}
+
+	active := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		active[id] = struct{}{}
+	}
+	return active, nil
+}
+
 // GetAllTenants reads every non-deleted tenant from the tenants table and
 // returns a map of tenantID → libpq DSN built from the global config credentials.
 // Only the database name is taken from each tenant row (via db_url).
