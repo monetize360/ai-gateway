@@ -134,10 +134,7 @@ func InitTenantStore(
 			globalCfg.ConnMaxLifetime = durationFromPositiveSeconds(cfg.ConnMaxLifetimeSeconds)
 		}
 	}
-	passwordDecryptor, err := tenantstore.NewDBPasswordDecryptor(
-		schemas.NewEnvVar(cfg.EncryptionPassword).GetValue(),
-		schemas.NewEnvVar(cfg.EncryptionSalt).GetValue(),
-	)
+	passwordDecryptor, err := newTenantDBPasswordDecryptor(cfg.EncryptionPassword, cfg.EncryptionSalt)
 	if err != nil {
 		return nil, fmt.Errorf("invalid tenant_store encryption settings: %w", err)
 	}
@@ -161,6 +158,39 @@ func InitTenantStore(
 
 	logger.Info("multi-tenant mode enabled")
 	return holder, nil
+}
+
+func newTenantDBPasswordDecryptor(rawPassword, rawSalt string) (*tenantstore.DBPasswordDecryptor, error) {
+	rawPassword = strings.TrimSpace(rawPassword)
+	rawSalt = strings.TrimSpace(rawSalt)
+	if rawPassword == "" && rawSalt == "" {
+		return tenantstore.NewDBPasswordDecryptor("", "")
+	}
+	if rawPassword == "" || rawSalt == "" {
+		return nil, fmt.Errorf("encryption_password and encryption_salt must both be set")
+	}
+
+	resolvedPassword, err := resolveRequiredTenantSecret("encryption_password", rawPassword)
+	if err != nil {
+		return nil, err
+	}
+	resolvedSalt, err := resolveRequiredTenantSecret("encryption_salt", rawSalt)
+	if err != nil {
+		return nil, err
+	}
+	return tenantstore.NewDBPasswordDecryptor(resolvedPassword, resolvedSalt)
+}
+
+func resolveRequiredTenantSecret(fieldName, rawValue string) (string, error) {
+	envVar := schemas.NewEnvVar(rawValue)
+	value := envVar.GetValue()
+	if value != "" {
+		return value, nil
+	}
+	if envVar.FromEnv {
+		return "", fmt.Errorf("%s references %s, which is unset or empty", fieldName, envVar.EnvVar)
+	}
+	return "", fmt.Errorf("%s resolved to an empty value", fieldName)
 }
 
 func postgresConfigFromFile(cfg *TenantStoreGlobalPostgresFile) *tenantstore.PostgresConfig {
