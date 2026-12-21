@@ -31,6 +31,11 @@ type TenantStoreFileConfig struct {
 	// AdminJWTPublicKey is the MPilot admin API RSA public key (jwt.key.public).
 	// When set, tenant admin routes accept Bearer tokens that carry only tenantId.
 	AdminJWTPublicKey string `json:"admin_jwt_public_key,omitempty"`
+	// EncryptionPassword and EncryptionSalt are the MPilot encryption.password and encryption.salt
+	// values (ENCRYPTION_PASSWORD / ENCRYPTION_SALT) that encrypt tenants.db_password. Use env.* references.
+	// Required only when tenant db_password values are encrypted.
+	EncryptionPassword string `json:"encryption_password,omitempty"`
+	EncryptionSalt     string `json:"encryption_salt,omitempty"`
 }
 
 // GovernanceCacheFileConfig configures the shared L2 Redis cache used by the
@@ -129,7 +134,14 @@ func InitTenantStore(
 			globalCfg.ConnMaxLifetime = durationFromPositiveSeconds(cfg.ConnMaxLifetimeSeconds)
 		}
 	}
-	globalDB, err := tenantstore.NewGlobalDB(ctx, globalCfg, logger)
+	passwordDecryptor, err := tenantstore.NewDBPasswordDecryptor(
+		schemas.NewEnvVar(cfg.EncryptionPassword).GetValue(),
+		schemas.NewEnvVar(cfg.EncryptionSalt).GetValue(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("invalid tenant_store encryption settings: %w", err)
+	}
+	globalDB, err := tenantstore.NewGlobalDB(ctx, globalCfg, passwordDecryptor, logger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialise global tenant DB: %w", err)
 	}

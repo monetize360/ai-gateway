@@ -26,13 +26,15 @@ type tenantRow struct {
 // tenant. Host, port, and SSL mode come from config.json; username and password
 // come from the tenants table (each tenant may have different credentials).
 type GlobalDB struct {
-	db        *gorm.DB
-	globalCfg *PostgresConfig // host/port/ssl_mode from config.json
-	logger    schemas.Logger
+	db                *gorm.DB
+	globalCfg         *PostgresConfig // host/port/ssl_mode from config.json
+	passwordDecryptor *DBPasswordDecryptor
+	logger            schemas.Logger
 }
 
 // NewGlobalDB opens a connection to the global DB and validates the config.
-func NewGlobalDB(ctx context.Context, cfg *PostgresConfig, logger schemas.Logger) (*GlobalDB, error) {
+// passwordDecryptor decrypts tenants.db_password values; nil accepts plaintext passwords only.
+func NewGlobalDB(ctx context.Context, cfg *PostgresConfig, passwordDecryptor *DBPasswordDecryptor, logger schemas.Logger) (*GlobalDB, error) {
 	if cfg == nil {
 		return nil, fmt.Errorf("global DB config is required")
 	}
@@ -88,7 +90,10 @@ func NewGlobalDB(ctx context.Context, cfg *PostgresConfig, logger schemas.Logger
 	sqlDB.SetConnMaxLifetime(lifetime)
 
 	logger.Info("global DB connected (%s)", cfg.DBName.GetValue())
-	return &GlobalDB{db: db, globalCfg: cfg, logger: logger}, nil
+	if passwordDecryptor == nil {
+		passwordDecryptor = &DBPasswordDecryptor{}
+	}
+	return &GlobalDB{db: db, globalCfg: cfg, passwordDecryptor: passwordDecryptor, logger: logger}, nil
 }
 
 // GetAllTenants reads every non-deleted tenant from the tenants table and
@@ -111,7 +116,12 @@ func (g *GlobalDB) GetAllTenants(ctx context.Context) (map[string]string, error)
 			g.logger.Warn("skipping tenant %s: cannot extract db_name from %q: %v", row.ID, row.DbURL, err)
 			continue
 		}
-		result[row.ID] = g.buildDSN(dbName, row.DbUsername, row.DbPassword)
+		password, err := g.passwordDecryptor.Decrypt(row.DbPassword)
+		if err != nil {
+			g.logger.Warn("skipping tenant %s: cannot decrypt db_password: %v", row.ID, err)
+			continue
+		}
+		result[row.ID] = g.buildDSN(dbName, row.DbUsername, password)
 	}
 	return result, nil
 }
@@ -130,7 +140,11 @@ func (g *GlobalDB) GetTenantDSN(ctx context.Context, tenantID string) (string, e
 	if err != nil {
 		return "", fmt.Errorf("tenant %q has invalid db_url %q: %w", tenantID, row.DbURL, err)
 	}
-	return g.buildDSN(dbName, row.DbUsername, row.DbPassword), nil
+	password, err := g.passwordDecryptor.Decrypt(row.DbPassword)
+	if err != nil {
+		return "", fmt.Errorf("tenant %q has undecryptable db_password: %w", tenantID, err)
+	}
+	return g.buildDSN(dbName, row.DbUsername, password), nil
 }
 
 // buildDSN constructs a libpq DSN using:
