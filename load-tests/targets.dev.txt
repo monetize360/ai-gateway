@@ -1,0 +1,14 @@
+# Dev postpaid loadgen targets for tenant 7dc47c63-0083-4974-9415-77c018fb3df1
+# Format: serviceId:billingAccountRef
+#
+# Previously verified:
+2738fd84-b49f-4e8a-ade1-4b5ec6eb0e9b:Org22
+# GPU Compute - L40S
+0f67328f-8ca9-4407-aefa-5d8d55dd176b:EXT-008
+# GPU Compute - H100 (multiple master accounts)
+c36a7db6-a07d-4946-82f9-4626556b360d:M-0001
+c36a7db6-a07d-4946-82f9-4626556b360d:M-0002
+c36a7db6-a07d-4946-82f9-4626556b360d:M-0003
+c36a7db6-a07d-4946-82f9-4626556b360d:M-0004
+c36a7db6-a07d-4946-82f9-4626556b360d:M-0005
+# 7e9a7899-bc68-4bdf-a273-42f7648e6438 had no rows in the DISTINCT query — add when mapped.
