@@ -1273,12 +1273,12 @@ func TestGovernanceStore_CheckOrgUnitHierarchyBudgetUsage(t *testing.T) {
 	store.budgetUsages.Store(exceededParent.ID, exceededParent)
 	store.budgetUsages.Store(unrelatedUser.ID, unrelatedUser)
 
-	decision, err := store.CheckOrgUnitHierarchyBudgetUsage(context.Background(), []string{userID}, nil, nil)
+	decision, err := store.CheckOrgUnitHierarchyBudgetUsage(context.Background(), []string{userID}, nil, nil, nil)
 	require.Error(t, err)
 	assert.Equal(t, DecisionBudgetExceeded, decision)
 	assert.Contains(t, err.Error(), "OrgUnit:"+parentID)
 
-	userDecision, userErr := store.CheckUserBudgetUsage(context.Background(), userID, nil, nil)
+	userDecision, userErr := store.CheckUserBudgetUsage(context.Background(), userID, nil, nil, nil)
 	require.Error(t, userErr)
 	assert.Equal(t, DecisionBudgetExceeded, userDecision)
 }
@@ -1295,7 +1295,7 @@ func TestGovernanceStore_CheckOrgUnitHierarchyBudgetUsage_IndependentOfUserRows(
 	store.budgetUsages.Store("bu-leaf-ok", buildOrgUnitBudgetUsage("bu-leaf-ok", leafID, 100, 10))
 	store.budgetUsages.Store("bu-user-exceeded", buildUserBudgetUsage("bu-user-exceeded", userID, 1, 5))
 
-	decision, err := store.CheckOrgUnitHierarchyBudgetUsage(context.Background(), []string{userID}, nil, nil)
+	decision, err := store.CheckOrgUnitHierarchyBudgetUsage(context.Background(), []string{userID}, nil, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, DecisionAllow, decision)
 }
@@ -1343,6 +1343,36 @@ func TestGovernanceStore_budgetUsagesForRequest_IncludesOrgUnitChain(t *testing.
 		ids = append(ids, usage.ID)
 	}
 	assert.ElementsMatch(t, []string{leafUsage.ID, parentUsage.ID, userUsage.ID}, ids)
+}
+
+func TestGovernanceStore_ScopedAccountBudgetLimitsOnlyThatAccount(t *testing.T) {
+	store, err := NewLocalGovernanceStore(context.Background(), NewMockLogger(), nil, &configstore.GovernanceConfig{}, nil)
+	require.NoError(t, err)
+
+	accountA, accountB, serviceID := "account-a", "account-b", "service-s"
+	exhausted := &configstoreTables.TableBudgetUsage{
+		ID: "bu-a-s", MaxLimit: 10, CurrentUsage: 10, ServiceID: &serviceID, ScopedAccountID: &accountA,
+	}
+	store.budgetUsages.Store(exhausted.ID, exhausted)
+
+	decision, err := store.CheckServiceBudgetUsage(context.Background(), serviceID, []string{accountA}, nil, nil)
+	require.Error(t, err)
+	assert.Equal(t, DecisionBudgetExceeded, decision)
+
+	for name, accountIDs := range map[string][]string{"other account": {accountB}, "no account": nil} {
+		decision, err = store.CheckServiceBudgetUsage(context.Background(), serviceID, accountIDs, nil, nil)
+		require.NoError(t, err, name)
+		assert.Equal(t, DecisionAllow, decision, name)
+	}
+
+	decision, err = store.CheckAccountBudgetUsage(context.Background(), accountA, nil, nil)
+	require.NoError(t, err, "account A may still use other services")
+	assert.Equal(t, DecisionAllow, decision)
+
+	exhausted.ScopedAccountID = nil
+	decision, err = store.CheckServiceBudgetUsage(context.Background(), serviceID, []string{accountB}, nil, nil)
+	require.Error(t, err, "a budget without a scoped account limits every account")
+	assert.Equal(t, DecisionBudgetExceeded, decision)
 }
 
 func seedOrgUnitChain(store *LocalGovernanceStore, userID, leafID, parentID string) {

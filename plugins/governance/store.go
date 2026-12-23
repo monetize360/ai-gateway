@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -240,9 +241,11 @@ type GovernanceStore interface {
 	CheckOrgHierarchyRateLimit(ctx context.Context, orgID string, request *EvaluationRequest, tokensBaselines map[string]int64, requestsBaselines map[string]int64) (Decision, error)
 	// Billing-scope BudgetUsage checks (budgetusage__m service_id / provider_id / account_id /
 	// user_id). These own every spend limit enforced in PreLLM. Account scopes are resolved from
-	// the VK organization's account hierarchy (not from the request body).
-	CheckServiceBudgetUsage(ctx context.Context, serviceID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
-	CheckProviderBudgetUsage(ctx context.Context, providerID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
+	// the VK organization's account hierarchy (not from the request body). accountIDs is that
+	// hierarchy (see BillingAccountIDs): a budget with a scoped_account_id outside it is ignored.
+	BillingAccountIDs(orgID string) []string
+	CheckServiceBudgetUsage(ctx context.Context, serviceID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
+	CheckProviderBudgetUsage(ctx context.Context, providerID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckAccountBudgetUsage(ctx context.Context, accountID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckAccountHierarchyBudgetUsage(ctx context.Context, orgID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckPrepaidWallet(ctx context.Context, orgID string, serviceID string) (Decision, error)
@@ -250,15 +253,15 @@ type GovernanceStore interface {
 	// account cannot be loaded, or that account has no external_id. Multiple accounts
 	// return DecisionAccountAmbiguous.
 	CheckLeafAccountExternalID(orgID string) (Decision, error)
-	CheckOrgUnitHierarchyBudgetUsage(ctx context.Context, userIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
-	CheckContractBudgetUsage(ctx context.Context, contractID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
+	CheckOrgUnitHierarchyBudgetUsage(ctx context.Context, userIDs []string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
+	CheckContractBudgetUsage(ctx context.Context, contractID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	// User governance in-memory operations (enterprise-only, but interface defined here for compatibility)
 	GetUserGovernance(ctx context.Context, userID string) (*UserGovernance, bool)
 	CreateUserGovernanceInMemory(ctx context.Context, userID string, budget *configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit)
 	UpdateUserGovernanceInMemory(ctx context.Context, userID string, budget *configstoreTables.TableBudget, rateLimit *configstoreTables.TableRateLimit)
 	DeleteUserGovernanceInMemory(ctx context.Context, userID string)
 	// User-level governance checks (enterprise-only rate limits; BudgetUsage for the user scope)
-	CheckUserBudgetUsage(ctx context.Context, userID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
+	CheckUserBudgetUsage(ctx context.Context, userID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckUserRateLimit(ctx context.Context, userID string, request *EvaluationRequest, tokensBaselines map[string]int64, requestsBaselines map[string]int64) (Decision, error)
 	UpdateUserBudgetUsageInMemory(ctx context.Context, userID string, cost float64) error
 	UpdateUserRateLimitUsageInMemory(ctx context.Context, userID string, tokensUsed int64, shouldUpdateTokens bool, shouldUpdateRequests bool) error
@@ -1622,6 +1625,15 @@ func (gs *LocalGovernanceStore) CheckOrgHierarchyRateLimit(ctx context.Context, 
 	return gs.CheckRateLimit(ctx, rateLimitsWithCategories, tokensBaselines, requestsBaselines)
 }
 
+// budgetAppliesToAccounts reports whether a budget limits requests billed to accountIDs. A budget
+// without a scoped account limits every account.
+func budgetAppliesToAccounts(usage *configstoreTables.TableBudgetUsage, accountIDs []string) bool {
+	if usage.ScopedAccountID == nil || *usage.ScopedAccountID == "" {
+		return true
+	}
+	return slices.Contains(accountIDs, *usage.ScopedAccountID)
+}
+
 // collectBudgetUsagesByOwnerFK gathers BudgetUsage rows whose owner FK matches match.
 func (gs *LocalGovernanceStore) collectBudgetUsagesByOwnerFK(entityKey string, match func(*configstoreTables.TableBudgetUsage) bool) map[string][]*configstoreTables.TableBudgetUsage {
 	var usages []*configstoreTables.TableBudgetUsage
@@ -1718,12 +1730,12 @@ func (gs *LocalGovernanceStore) DeleteBudgetUsage(ctx context.Context, usageID s
 
 // CheckServiceBudgetUsage checks BudgetUsage rows owned by service_id.
 // Empty serviceID skips the check (DecisionAllow).
-func (gs *LocalGovernanceStore) CheckServiceBudgetUsage(ctx context.Context, serviceID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
+func (gs *LocalGovernanceStore) CheckServiceBudgetUsage(ctx context.Context, serviceID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
 	if serviceID == "" {
 		return DecisionAllow, nil
 	}
 	entityWise := gs.collectBudgetUsagesByOwnerFK("Service:"+serviceID, func(u *configstoreTables.TableBudgetUsage) bool {
-		return u.ServiceID != nil && *u.ServiceID == serviceID
+		return u.ServiceID != nil && *u.ServiceID == serviceID && budgetAppliesToAccounts(u, accountIDs)
 	})
 	if len(entityWise) == 0 {
 		return DecisionAllow, nil
@@ -1733,12 +1745,12 @@ func (gs *LocalGovernanceStore) CheckServiceBudgetUsage(ctx context.Context, ser
 
 // CheckProviderBudgetUsage checks BudgetUsage rows owned by provider_id (config_providers.id).
 // Empty providerID skips the check (DecisionAllow).
-func (gs *LocalGovernanceStore) CheckProviderBudgetUsage(ctx context.Context, providerID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
+func (gs *LocalGovernanceStore) CheckProviderBudgetUsage(ctx context.Context, providerID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
 	if providerID == "" {
 		return DecisionAllow, nil
 	}
 	entityWise := gs.collectBudgetUsagesByOwnerFK("Provider:"+providerID, func(u *configstoreTables.TableBudgetUsage) bool {
-		return u.ProviderID != nil && *u.ProviderID == providerID
+		return u.ProviderID != nil && *u.ProviderID == providerID && budgetAppliesToAccounts(u, accountIDs)
 	})
 	if len(entityWise) == 0 {
 		return DecisionAllow, nil
@@ -1813,6 +1825,17 @@ func (gs *LocalGovernanceStore) accountHierarchyIDs(orgID string) ([]string, boo
 		account = gs.loadAccount(parentID)
 	}
 	return chain, true
+}
+
+// BillingAccountIDs returns the account chain requests of orgID are billed to, leaf first. It is
+// empty when the organization maps to no account, or to several (PreLLM rejects that separately).
+func (gs *LocalGovernanceStore) BillingAccountIDs(orgID string) []string {
+	orgID = strings.TrimSpace(orgID)
+	if orgID == "" {
+		return nil
+	}
+	accountIDs, _ := gs.accountHierarchyIDs(orgID)
+	return accountIDs
 }
 
 // ResolveLeafAccountExternalID returns the external_id of the leaf billing account for orgID.
@@ -1922,12 +1945,12 @@ func (gs *LocalGovernanceStore) orgUnitHierarchyIDs(orgUnitID string) []string {
 }
 
 // CheckOrgUnitBudgetUsage checks BudgetUsage rows owned by org_unit_id.
-func (gs *LocalGovernanceStore) CheckOrgUnitBudgetUsage(ctx context.Context, orgUnitID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
+func (gs *LocalGovernanceStore) CheckOrgUnitBudgetUsage(ctx context.Context, orgUnitID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
 	if orgUnitID == "" {
 		return DecisionAllow, nil
 	}
 	entityWise := gs.collectBudgetUsagesByOwnerFK("OrgUnit:"+orgUnitID, func(u *configstoreTables.TableBudgetUsage) bool {
-		return u.OrgUnitID != nil && *u.OrgUnitID == orgUnitID
+		return u.OrgUnitID != nil && *u.OrgUnitID == orgUnitID && budgetAppliesToAccounts(u, accountIDs)
 	})
 	if len(entityWise) == 0 {
 		return DecisionAllow, nil
@@ -1937,7 +1960,7 @@ func (gs *LocalGovernanceStore) CheckOrgUnitBudgetUsage(ctx context.Context, org
 
 // CheckOrgUnitHierarchyBudgetUsage checks org-unit BudgetUsage independently of user-scoped
 // rows. For each user, the leaf org unit (users.org_unit_id) and each ancestor is checked.
-func (gs *LocalGovernanceStore) CheckOrgUnitHierarchyBudgetUsage(ctx context.Context, userIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
+func (gs *LocalGovernanceStore) CheckOrgUnitHierarchyBudgetUsage(ctx context.Context, userIDs []string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
 	seenOrgUnits := map[string]bool{}
 	for _, userID := range uniqueNonEmptyStrings(userIDs...) {
 		leafID := gs.orgUnitIDForUser(userID)
@@ -1949,7 +1972,7 @@ func (gs *LocalGovernanceStore) CheckOrgUnitHierarchyBudgetUsage(ctx context.Con
 				continue
 			}
 			seenOrgUnits[orgUnitID] = true
-			decision, err := gs.CheckOrgUnitBudgetUsage(ctx, orgUnitID, request, baselines)
+			decision, err := gs.CheckOrgUnitBudgetUsage(ctx, orgUnitID, accountIDs, request, baselines)
 			if err != nil || decision != DecisionAllow {
 				return decision, err
 			}
@@ -2176,12 +2199,12 @@ func (gs *LocalGovernanceStore) CheckAccountBudgetUsage(ctx context.Context, acc
 
 // CheckContractBudgetUsage checks BudgetUsage rows owned by contract_id.
 // Empty contractID skips the check (DecisionAllow).
-func (gs *LocalGovernanceStore) CheckContractBudgetUsage(ctx context.Context, contractID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
+func (gs *LocalGovernanceStore) CheckContractBudgetUsage(ctx context.Context, contractID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
 	if contractID == "" {
 		return DecisionAllow, nil
 	}
 	entityWise := gs.collectBudgetUsagesByOwnerFK("Contract:"+contractID, func(u *configstoreTables.TableBudgetUsage) bool {
-		return u.ContractID != nil && *u.ContractID == contractID
+		return u.ContractID != nil && *u.ContractID == contractID && budgetAppliesToAccounts(u, accountIDs)
 	})
 	if len(entityWise) == 0 {
 		return DecisionAllow, nil
@@ -2191,12 +2214,12 @@ func (gs *LocalGovernanceStore) CheckContractBudgetUsage(ctx context.Context, co
 
 // CheckUserBudgetUsage checks BudgetUsage rows owned by user_id.
 // Empty userID skips the check (DecisionAllow).
-func (gs *LocalGovernanceStore) CheckUserBudgetUsage(ctx context.Context, userID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
+func (gs *LocalGovernanceStore) CheckUserBudgetUsage(ctx context.Context, userID string, accountIDs []string, request *EvaluationRequest, baselines map[string]float64) (Decision, error) {
 	if userID == "" {
 		return DecisionAllow, nil
 	}
 	entityWise := gs.collectBudgetUsagesByOwnerFK("User:"+userID, func(u *configstoreTables.TableBudgetUsage) bool {
-		return u.UserID != nil && *u.UserID == userID
+		return u.UserID != nil && *u.UserID == userID && budgetAppliesToAccounts(u, accountIDs)
 	})
 	if len(entityWise) == 0 {
 		return DecisionAllow, nil
@@ -4576,14 +4599,18 @@ func (gs *LocalGovernanceStore) budgetUsagesForRequest(model string, provider sc
 			usages = append(usages, scoped...)
 		}
 	}
+	var accountIDs []string
+	if vk != nil {
+		accountIDs = gs.BillingAccountIDs(vk.GovernanceScopeOrgIDString())
+	}
 	if serviceID := gs.ResolveConfigModelServiceID(provider, model); serviceID != "" {
 		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.ServiceID != nil && *u.ServiceID == serviceID
+			return u.ServiceID != nil && *u.ServiceID == serviceID && budgetAppliesToAccounts(u, accountIDs)
 		})
 	}
 	if providerID := gs.ResolveConfigProviderID(provider); providerID != "" {
 		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.ProviderID != nil && *u.ProviderID == providerID
+			return u.ProviderID != nil && *u.ProviderID == providerID && budgetAppliesToAccounts(u, accountIDs)
 		})
 	}
 	if vk == nil {
@@ -4592,25 +4619,21 @@ func (gs *LocalGovernanceStore) budgetUsagesForRequest(model string, provider sc
 	if vk.UserID != nil {
 		if userID := strings.TrimSpace(*vk.UserID); userID != "" {
 			appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-				return u.UserID != nil && *u.UserID == userID
+				return u.UserID != nil && *u.UserID == userID && budgetAppliesToAccounts(u, accountIDs)
 			})
 			if leafID := gs.orgUnitIDForUser(userID); leafID != "" {
 				for _, orgUnitID := range gs.orgUnitHierarchyIDs(leafID) {
 					appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-						return u.OrgUnitID != nil && *u.OrgUnitID == orgUnitID
+						return u.OrgUnitID != nil && *u.OrgUnitID == orgUnitID && budgetAppliesToAccounts(u, accountIDs)
 					})
 				}
 			}
 		}
 	}
-	if orgID := vk.GovernanceScopeOrgIDString(); orgID != "" {
-		if accountIDs, unique := gs.accountHierarchyIDs(orgID); unique {
-			for _, accountID := range accountIDs {
-				appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-					return u.AccountID != nil && *u.AccountID == accountID
-				})
-			}
-		}
+	for _, accountID := range accountIDs {
+		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
+			return u.AccountID != nil && *u.AccountID == accountID
+		})
 	}
 	return usages
 }
