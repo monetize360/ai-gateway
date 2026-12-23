@@ -4,7 +4,8 @@
 // MPilot worker consumes, with no gateway or HTTP call in between:
 //
 //	topic {topic-prefix}_{tenantID}   default usage_events_<tenantID>
-//	key   loadgen-txn-<n>, the same value as externalTransactionId
+//	key   the event's billingAccountRef (the worker requires it, so one account stays on one partition);
+//	      externalTransactionId is loadgen-txn-<n>
 //	partitioner franz-go StickyKeyPartitioner (Kafka murmur2)
 //
 // The prefix and the rating group prefix are the worker's
@@ -51,9 +52,12 @@ const (
 )
 
 // usageTarget is one serviceId + billingAccountRef pair written onto usage events.
+// Dimensions, when set, replace the default dimension map for this target. Keys must match the
+// service's dimension names exactly, because rating looks up each dimension by name.
 type usageTarget struct {
-	ServiceID         string `json:"serviceId"`
-	BillingAccountRef string `json:"billingAccountRef"`
+	ServiceID         string            `json:"serviceId"`
+	BillingAccountRef string            `json:"billingAccountRef"`
+	Dimensions        map[string]string `json:"-"`
 }
 
 func main() {
@@ -70,6 +74,7 @@ func main() {
 	billingAccountFlag := flag.String("billing-account", envOr("BILLING_ACCOUNT_REF", defaultBillingAccount), "single billingAccountRef when -targets is empty")
 	targetsFlag := flag.String("targets", envOr("LOADGEN_TARGETS", ""), "comma-separated serviceId:billingAccountRef pairs (round-robin). Overrides -service-id/-billing-account")
 	targetsFile := flag.String("targets-file", envOr("LOADGEN_TARGETS_FILE", ""), "file with one serviceId:billingAccountRef (or serviceId<whitespace>account) per line")
+	dimensionsFile := flag.String("dimensions-file", envOr("LOADGEN_DIMENSIONS_FILE", ""), "JSON object mapping serviceId to {dimensionName: value}. Services without an entry get the default token dimensions")
 	workers := flag.Int("c", 64, "producer goroutines")
 	statsEvery := flag.Duration("stats-every", time.Second, "CPU and memory sample interval")
 	statsOut := flag.String("stats-out", filepath.Join(os.TempDir(), "usage-events-loadgen-stats.csv"), "CSV path for CPU and memory samples")
@@ -113,6 +118,14 @@ func main() {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "targets: %v\n", err)
 		os.Exit(2)
+	}
+	dimensionSets, err := loadServiceDimensionSets(*dimensionsFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dimensions: %v\n", err)
+		os.Exit(2)
+	}
+	for i := range targets {
+		targets[i].Dimensions = dimensionSets[targets[i].ServiceID]
 	}
 
 	client, err := kgo.NewClient(
@@ -193,7 +206,9 @@ func main() {
 				start := time.Now()
 				client.Produce(context.Background(), &kgo.Record{
 					Topic: topic,
-					Key:   []byte(txnID),
+					// The worker rejects a record whose key is not the billingAccountRef: one account must stay
+					// on one rating partition (UsageEventKafkaWorker.requireKafkaKeyMatchesAccount).
+					Key:   []byte(target.BillingAccountRef),
 					Value: payload,
 				}, func(_ *kgo.Record, produceErr error) {
 					latency.Add(uint64(time.Since(start).Nanoseconds()))
@@ -208,7 +223,7 @@ func main() {
 		}()
 	}
 
-	fmt.Printf("usage-events-loadgen topic=%s key=loadgen-txn-<n> rps=%d duration=%s brokers=%s workers=%d targets=%d\n",
+	fmt.Printf("usage-events-loadgen topic=%s key=billingAccountRef rps=%d duration=%s brokers=%s workers=%d targets=%d\n",
 		topic, targetRPS, *duration, *brokers, *workers, len(targets))
 	for i, t := range targets {
 		fmt.Printf("  target[%d] serviceId=%s billingAccountRef=%s\n", i, t.ServiceID, t.BillingAccountRef)
@@ -259,7 +274,7 @@ func main() {
 
 			summary := map[string]any{
 				"topic":           topic,
-				"key":             "externalTransactionId",
+				"key":             "billingAccountRef",
 				"partitioner":     "sticky-key",
 				"tenant_id":       *tenantID,
 				"brokers":         *brokers,
@@ -416,23 +431,50 @@ func ratingTopicLag(lags kadm.DescribedGroupLags, group, topic string) (int64, s
 	return sum, "waiting", nil
 }
 
+// defaultUsageDimensions are the token dimensions sent to services that have no entry in the
+// dimensions file. They match the Inference Tokens service's dimension names only in part.
+func defaultUsageDimensions() map[string]string {
+	return map[string]string{
+		"model":              "moonshotai/Kimi-VL-A3B-Thinking",
+		"ttft_ms":            "882",
+		"provider":           "DigiPowerX",
+		"input_token":        "83",
+		"output_token":       "901",
+		"api_latency_ms":     "3375",
+		"virtual_key_id":     "eb465bf1-88b8-4a27-b67e-e3ef5fbf78a7",
+		"cached_input_token": "32",
+	}
+}
+
+// loadServiceDimensionSets reads the optional JSON file that maps serviceId to the dimension
+// values its usage events carry. An empty path means no per-service sets.
+func loadServiceDimensionSets(path string) (map[string]map[string]string, error) {
+	if strings.TrimSpace(path) == "" {
+		return map[string]map[string]string{}, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read dimensions file: %w", err)
+	}
+	var sets map[string]map[string]string
+	if err := json.Unmarshal(data, &sets); err != nil {
+		return nil, fmt.Errorf("parse dimensions file: %w", err)
+	}
+	return sets, nil
+}
+
 func usagePayload(orgID, txnID string, target usageTarget) []byte {
+	dimensions := target.Dimensions
+	if len(dimensions) == 0 {
+		dimensions = defaultUsageDimensions()
+	}
 	msg := map[string]any{
 		"organizationId":        orgID,
 		"externalTransactionId": txnID,
 		"serviceId":             target.ServiceID,
 		"eventTimestamp":        time.Now().UTC().Format(time.RFC3339Nano),
 		"billingAccountRef":     target.BillingAccountRef,
-		"dimensions": map[string]string{
-			"model":              "moonshotai/Kimi-VL-A3B-Thinking",
-			"ttft_ms":            "882",
-			"provider":           "DigiPowerX",
-			"input_token":        "83",
-			"output_token":       "901",
-			"api_latency_ms":     "3375",
-			"virtual_key_id":     "eb465bf1-88b8-4a27-b67e-e3ef5fbf78a7",
-			"cached_input_token": "32",
-		},
+		"dimensions":            dimensions,
 	}
 	b, err := json.Marshal(msg)
 	if err != nil {

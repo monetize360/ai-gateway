@@ -98,6 +98,12 @@ if [[ -n "${TARGETS_FILE}" && "${TARGETS_FILE}" != /* ]]; then
   TARGETS_FILE="${SCRIPT_DIR}/${TARGETS_FILE}"
 fi
 
+# LOADGEN_DIMENSIONS_FILE maps each serviceId to the dimension names and values its events carry (see
+# targets.dev.dimensions.json). The loadgen reads it from its own directory, so resolve a relative path here.
+if [[ -n "${LOADGEN_DIMENSIONS_FILE:-}" && "${LOADGEN_DIMENSIONS_FILE}" != /* ]]; then
+  export LOADGEN_DIMENSIONS_FILE="${SCRIPT_DIR}/${LOADGEN_DIMENSIONS_FILE}"
+fi
+
 args=(
   -profile "${PROFILE}"
   -duration "${DURATION}"

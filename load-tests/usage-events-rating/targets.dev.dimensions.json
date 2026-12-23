@@ -1,0 +1,14 @@
+{
+  "2738fd84-b49f-4e8a-ade1-4b5ec6eb0e9b": {
+    "Input_Tokens": "83",
+    "Output_Tokens": "901"
+  },
+  "0f67328f-8ca9-4407-aefa-5d8d55dd176b": {
+    "GPU_Qty": "1",
+    "GPU_Hrs": "1"
+  },
+  "c36a7db6-a07d-4946-82f9-4626556b360d": {
+    "GPU_Qty": "1",
+    "GPU_Hrs": "1"
+  }
+}
