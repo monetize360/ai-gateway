@@ -63,21 +63,16 @@ Configuration lives at `tenant_store.governance_cache`:
 
 ### Redis Cluster
 
-On a Redis Cluster, MPilot writes one tenant's governance keys in a single Lua script, so they must
-share a hash slot. The tag is on by default in both services, and both must use the same setting:
+MPilot writes one tenant's governance keys in a single Lua script, so on a Redis Cluster they must
+share a hash slot. Both services always wrap the tenant id in `{}`, on every Redis topology, and there
+is no setting for it: `<prefix>:tenant:{<tenant_id>}:version`, `...:entities:<kind>` and so on.
 
-- MPilot: `app.ai-gateway.governance-cache.hash-tag-enabled=true` (`GOVERNANCE_REDIS_HASH_TAG_ENABLED`)
-  writes `<prefix>:tenant:{<tenant_id>}:version`, `...:entities:<kind>` and so on.
-- Gateway: `"tenant_hash_tag": true` reads the same names, and `"cluster": true` connects with a
-  cluster client. `address` is then the comma separated seed nodes, for example
-  `"redis-0:6379,redis-1:6379,redis-2:6379"`; `database` is ignored.
+`"cluster": true` connects the Gateway with a cluster client. `address` is then the comma separated
+seed nodes, for example `"redis-0:6379,redis-1:6379,redis-2:6379"`; `database` is ignored.
 
-Deploy the matching MPilot release together with the gateway. For an MPilot that still writes the plain
-names, set `"tenant_hash_tag": false` until it is upgraded.
-
-The two tag flags can be on first against the current standalone or Sentinel Redis, and
-`cluster` switched on later when the data moves. After the key names change, a tenant reads as not
-seeded until MPilot reseeds it, and the gateway uses its Postgres fallback meanwhile.
+An MPilot that still writes the plain names (`<prefix>:tenant:<tenant_id>:...`) does not work with this
+Gateway, so deploy the matching MPilot release together with it. After the key names change, a tenant
+reads as not seeded until MPilot reseeds it, and the gateway uses its Postgres fallback meanwhile.
 
 `bucket_count` defaults to 48 in the gateway, as `app.rating.redis-counter.bucket-count` does in MPilot.
 If MPilot uses another value, set the same one (1 for unbucketed) under `billing_reservation.balance_redis` so

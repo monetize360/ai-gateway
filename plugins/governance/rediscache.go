@@ -42,10 +42,6 @@ type RedisCacheConfig struct {
 	// Cluster connects with a Redis Cluster client. Address then holds the comma separated
 	// seed nodes, and Database is ignored because a cluster only has database 0.
 	Cluster bool
-	// TenantHashTag reads "<prefix>:tenant:{<tenant>}:..." instead of "<prefix>:tenant:<tenant>:...".
-	// It must match MPilot's app.ai-gateway.governance-cache.hash-tag-enabled, which writes the
-	// tenant's keys with the tag so that they share one cluster slot.
-	TenantHashTag bool
 }
 
 type governanceCacheEvent struct {
@@ -74,11 +70,9 @@ var redisGovernanceEntityKinds = []string{
 // redisGovernanceCache reads the entity hashes written by MPilot. Pub/sub is an
 // acceleration path; the monotonic version key makes a missed notification safe.
 type redisGovernanceCache struct {
-	client redis.UniversalClient
-	prefix string
-	// tenantHashTag wraps the tenant id of every key in {}; see RedisCacheConfig.TenantHashTag.
-	tenantHashTag bool
-	channel       string
+	client  redis.UniversalClient
+	prefix  string
+	channel string
 	// balancePrefix is the live balance namespace; see RedisCacheConfig.BalanceKeyPrefix.
 	balancePrefix string
 	logger        interface {
@@ -166,7 +160,6 @@ func newRedisGovernanceCache(cfg RedisCacheConfig, logger interface {
 	return &redisGovernanceCache{
 		client:        client,
 		prefix:        cfg.KeyPrefix,
-		tenantHashTag: cfg.TenantHashTag,
 		balancePrefix: cfg.BalanceKeyPrefix,
 		channel:       cfg.Channel,
 		logger:        logger,
@@ -240,13 +233,10 @@ func splitRedisAddresses(address string) []string {
 	return addresses
 }
 
-// tenantKeyPrefix is "<prefix>:tenant:<id>", or "<prefix>:tenant:{<id>}" when the tenant hash tag
-// is on. It mirrors GovernanceRedisWriter.tenantKeyPrefix in MPilot and the two must stay identical.
+// tenantKeyPrefix is "<prefix>:tenant:{<id>}" so every governance key of a tenant hashes to one
+// Redis Cluster slot. It mirrors GovernanceRedisWriter.tenantKeyPrefix in MPilot.
 func (c *redisGovernanceCache) tenantKeyPrefix(tenantID string) string {
-	if c.tenantHashTag {
-		return c.prefix + ":tenant:{" + tenantID + "}"
-	}
-	return c.prefix + ":tenant:" + tenantID
+	return c.prefix + ":tenant:{" + tenantID + "}"
 }
 
 func (c *redisGovernanceCache) versionKey(tenantID string) string {

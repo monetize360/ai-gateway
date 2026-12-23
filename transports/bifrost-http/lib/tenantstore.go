@@ -57,15 +57,6 @@ type GovernanceCacheFileConfig struct {
 	ConnectTimeoutMS int    `json:"connect_timeout_ms,omitempty"`
 	// Cluster connects with a Redis Cluster client; address is then a comma separated seed node list.
 	Cluster bool `json:"cluster,omitempty"`
-	// TenantHashTag reads governance keys as "<prefix>:tenant:{<tenant>}:...". It must match MPilot's
-	// app.ai-gateway.governance-cache.hash-tag-enabled. Defaults to true when omitted.
-	TenantHashTag *bool `json:"tenant_hash_tag,omitempty"`
-}
-
-// TenantHashTagEnabled reports whether governance keys carry the tenant hash tag. It is true unless
-// tenant_hash_tag is explicitly set to false.
-func (c *GovernanceCacheFileConfig) TenantHashTagEnabled() bool {
-	return c.TenantHashTag == nil || *c.TenantHashTag
 }
 
 // TenantStoreGlobalPostgresFile holds plain-string postgres settings for the global DB.

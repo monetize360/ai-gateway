@@ -114,7 +114,6 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				LRUTTL:           time.Duration(cacheConfig.LRUTTLSeconds) * time.Second,
 				ConnectTimeout:   time.Duration(cacheConfig.ConnectTimeoutMS) * time.Millisecond,
 				Cluster:          cacheConfig.Cluster,
-				TenantHashTag:    cacheConfig.TenantHashTagEnabled(),
 			}
 		}
 		inMemoryStore := &GovernanceInMemoryStore{Config: bifrostConfig}
