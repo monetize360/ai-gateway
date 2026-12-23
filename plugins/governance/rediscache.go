@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,23 +17,31 @@ import (
 )
 
 const (
-	defaultGovernanceCachePrefix  = "mpilot:ai-gateway:governance"
+	defaultGovernanceCachePrefix = "mpilot:ai-gateway:governance"
+	// defaultBalanceKeyPrefix is MPilot's live balance namespace (app.rating.redis-counter.key-prefix).
+	defaultBalanceKeyPrefix       = "mpilot:rcounter"
 	defaultGovernanceCacheChannel = "mpilot:ai-gateway:governance:changed"
 )
 
 // RedisCacheConfig is deliberately transport-agnostic so the governance plugin
 // can be used outside the HTTP server too.
 type RedisCacheConfig struct {
-	Address        string
-	Username       string
-	Password       string
-	Database       int
-	TLS            bool
-	KeyPrefix      string
-	Channel        string
-	LRUCapacity    int
-	LRUTTL         time.Duration
-	ConnectTimeout time.Duration
+	Address   string
+	Username  string
+	Password  string
+	Database  int
+	TLS       bool
+	KeyPrefix string
+	Channel   string
+	// BalanceKeyPrefix is where MPilot keeps live wallet balances and budget spend
+	// (default "mpilot:rcounter"); a tenant with a "<prefix>:{<tenant>}:seeded" key is on Redis balances.
+	BalanceKeyPrefix string
+	LRUCapacity      int
+	LRUTTL           time.Duration
+	ConnectTimeout   time.Duration
+	// Cluster connects with a Redis Cluster client. Address then holds the comma separated
+	// seed nodes, and Database is ignored because a cluster only has database 0.
+	Cluster bool
 }
 
 type governanceCacheEvent struct {
@@ -62,10 +70,12 @@ var redisGovernanceEntityKinds = []string{
 // redisGovernanceCache reads the entity hashes written by MPilot. Pub/sub is an
 // acceleration path; the monotonic version key makes a missed notification safe.
 type redisGovernanceCache struct {
-	client  *redis.Client
+	client  redis.UniversalClient
 	prefix  string
 	channel string
-	logger  interface {
+	// balancePrefix is the live balance namespace; see RedisCacheConfig.BalanceKeyPrefix.
+	balancePrefix string
+	logger        interface {
 		Debug(string, ...any)
 		Warn(string, ...any)
 	}
@@ -75,7 +85,10 @@ type redisGovernanceCache struct {
 }
 
 type redisGovernanceSnapshot struct {
-	Version       int64
+	Version int64
+	// LiveBalances is true when MPilot keeps this tenant's wallet balances and budget spend in Redis.
+	// The wallet and budget_usage envelopes are then the live values, and Postgres lags behind them.
+	LiveBalances  bool
 	Organizations []configstoreTables.TableOrganization
 	VirtualKeys   []configstoreTables.TableVirtualKey
 	Budgets       []configstoreTables.TableBudget
@@ -118,22 +131,39 @@ func newRedisGovernanceCache(cfg RedisCacheConfig, logger interface {
 	if cfg.LRUTTL <= 0 {
 		cfg.LRUTTL = 5 * time.Minute
 	}
-	options := &redis.Options{
-		Addr:        cfg.Address,
-		Username:    cfg.Username,
-		Password:    cfg.Password,
-		DB:          cfg.Database,
-		DialTimeout: cfg.ConnectTimeout,
-	}
+	var tlsConfig *tls.Config
 	if cfg.TLS {
-		options.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	var client redis.UniversalClient
+	if cfg.Cluster {
+		client = redis.NewClusterClient(&redis.ClusterOptions{
+			Addrs:       splitRedisAddresses(cfg.Address),
+			Username:    cfg.Username,
+			Password:    cfg.Password,
+			DialTimeout: cfg.ConnectTimeout,
+			TLSConfig:   tlsConfig,
+		})
+	} else {
+		client = redis.NewClient(&redis.Options{
+			Addr:        cfg.Address,
+			Username:    cfg.Username,
+			Password:    cfg.Password,
+			DB:          cfg.Database,
+			DialTimeout: cfg.ConnectTimeout,
+			TLSConfig:   tlsConfig,
+		})
+	}
+	if cfg.BalanceKeyPrefix == "" {
+		cfg.BalanceKeyPrefix = defaultBalanceKeyPrefix
 	}
 	return &redisGovernanceCache{
-		client:  redis.NewClient(options),
-		prefix:  cfg.KeyPrefix,
-		channel: cfg.Channel,
-		logger:  logger,
-		local:   newTenantSnapshotLRU(cfg.LRUCapacity, cfg.LRUTTL),
+		client:        client,
+		prefix:        cfg.KeyPrefix,
+		balancePrefix: cfg.BalanceKeyPrefix,
+		channel:       cfg.Channel,
+		logger:        logger,
+		local:         newTenantSnapshotLRU(cfg.LRUCapacity, cfg.LRUTTL),
 	}, nil
 }
 
@@ -192,8 +222,25 @@ func (c *redisGovernanceCache) stop() {
 	_ = c.client.Close()
 }
 
+// splitRedisAddresses turns "host1:6379, host2:6379" into the seed node list of a cluster client.
+func splitRedisAddresses(address string) []string {
+	var addresses []string
+	for _, part := range strings.Split(address, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			addresses = append(addresses, trimmed)
+		}
+	}
+	return addresses
+}
+
+// tenantKeyPrefix is "<prefix>:tenant:{<id>}" so every governance key of a tenant hashes to one
+// Redis Cluster slot. It mirrors GovernanceRedisWriter.tenantKeyPrefix in MPilot.
+func (c *redisGovernanceCache) tenantKeyPrefix(tenantID string) string {
+	return c.prefix + ":tenant:{" + tenantID + "}"
+}
+
 func (c *redisGovernanceCache) versionKey(tenantID string) string {
-	return c.prefix + ":tenant:" + tenantID + ":version"
+	return c.tenantKeyPrefix(tenantID) + ":version"
 }
 
 func (c *redisGovernanceCache) load(ctx context.Context, tenantID string) (*redisGovernanceSnapshot, error) {
@@ -206,8 +253,12 @@ func (c *redisGovernanceCache) load(ctx context.Context, tenantID string) (*redi
 		c.local.remove(tenantID)
 		return nil, nil
 	}
+	liveBalances, err := c.liveBalances(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
 	if cached, ok := c.local.get(tenantID); ok && cached.Version == version {
-		return decodeGovernanceSnapshot(cached)
+		return decodeGovernanceSnapshot(cached, liveBalances)
 	}
 	raw, err := c.readEntities(ctx, tenantID)
 	if err != nil {
@@ -215,7 +266,20 @@ func (c *redisGovernanceCache) load(ctx context.Context, tenantID string) (*redi
 	}
 	raw.Version = version
 	c.local.put(tenantID, raw)
-	return decodeGovernanceSnapshot(raw)
+	return decodeGovernanceSnapshot(raw, liveBalances)
+}
+
+// liveBalances reports whether MPilot keeps the tenant's balances in Redis, which it marks with
+// the "seeded" key of the tenant's balance namespace. MPilot writes that key to the same Redis as the
+// governance keys. A failed read is an error, not "false": treating the tenant as not live would make
+// the gateway use lagging Postgres spend and reset budget periods that MPilot owns.
+func (c *redisGovernanceCache) liveBalances(ctx context.Context, tenantID string) (bool, error) {
+	seededKey := c.balancePrefix + ":{" + tenantID + "}:seeded"
+	exists, err := c.client.Exists(ctx, seededKey).Result()
+	if err != nil {
+		return false, fmt.Errorf("read live balance marker %s (the governance Redis user needs read access to it): %w", seededKey, err)
+	}
+	return exists > 0, nil
 }
 
 // version returns 0 when the tenant has not been seeded (redis.Nil).
@@ -232,21 +296,20 @@ func (c *redisGovernanceCache) versions(ctx context.Context, tenantIDs []string)
 	if len(tenantIDs) == 0 {
 		return out, nil
 	}
-	keys := make([]string, len(tenantIDs))
+	// One GET per tenant in a single pipeline rather than one MGET: the version keys of different
+	// tenants live in different cluster slots, and a multi-key MGET across slots fails with CROSSSLOT.
+	pipe := c.client.Pipeline()
+	commands := make([]*redis.StringCmd, len(tenantIDs))
 	for i, tenantID := range tenantIDs {
-		keys[i] = c.versionKey(tenantID)
+		commands[i] = pipe.Get(ctx, c.versionKey(tenantID))
 	}
-	values, err := c.client.MGet(ctx, keys...).Result()
-	if err != nil {
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return nil, err
 	}
-	for i, value := range values {
-		var version int64
-		switch v := value.(type) {
-		case string:
-			version, _ = strconv.ParseInt(v, 10, 64)
-		case int64:
-			version = v
+	for i, command := range commands {
+		version, err := command.Int64()
+		if err != nil && !errors.Is(err, redis.Nil) {
+			return nil, err
 		}
 		out[tenantIDs[i]] = version
 	}
@@ -259,7 +322,7 @@ func (c *redisGovernanceCache) readEntities(ctx context.Context, tenantID string
 	pipe := c.client.Pipeline()
 	commands := make([]*redis.StringSliceCmd, len(redisGovernanceEntityKinds))
 	for i, kind := range redisGovernanceEntityKinds {
-		commands[i] = pipe.HVals(ctx, c.prefix+":tenant:"+tenantID+":entities:"+kind)
+		commands[i] = pipe.HVals(ctx, c.tenantKeyPrefix(tenantID)+":entities:"+kind)
 	}
 	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
 		return nil, err
@@ -306,8 +369,8 @@ func joinEntityEnvelopes(kind string, values []string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func decodeGovernanceSnapshot(raw *redisGovernanceRaw) (*redisGovernanceSnapshot, error) {
-	snapshot := &redisGovernanceSnapshot{Version: raw.Version}
+func decodeGovernanceSnapshot(raw *redisGovernanceRaw, liveBalances bool) (*redisGovernanceSnapshot, error) {
+	snapshot := &redisGovernanceSnapshot{Version: raw.Version, LiveBalances: liveBalances}
 	targets := map[string]any{
 		"organizations": &snapshot.Organizations,
 		"virtual_keys":  &snapshot.VirtualKeys,

@@ -10,6 +10,7 @@ const (
 	KafkaBootstrapServersEnv        = "KAFKA_BOOTSTRAP_SERVERS"
 	KafkaUsageTopicPrefixEnv        = "KAFKA_USAGE_TOPIC_PREFIX"
 	KafkaBillingAlertTopicPrefixEnv = "KAFKA_BILLING_ALERT_TOPIC_PREFIX"
+	KafkaBalanceTopicPrefixEnv      = "KAFKA_BALANCE_TOPIC_PREFIX"
 	KafkaClientIDEnv                = "KAFKA_CLIENT_ID"
 
 	// DefaultUsageTopicPrefix must match AppKafkaProperties.Usage.topicPrefix
@@ -17,6 +18,8 @@ const (
 	DefaultUsageTopicPrefix = "inference-usage"
 	// DefaultBillingAlertTopicPrefix must match AppKafkaProperties.BillingAlert.topicPrefix.
 	DefaultBillingAlertTopicPrefix = "billing-alert"
+	// DefaultBalanceTopicPrefix must match AppKafkaProperties.BalanceUpdate.topicPrefix.
+	DefaultBalanceTopicPrefix = "mpilot.balance.update"
 	DefaultKafkaClientID           = "ai-gateway-kafka-ingest"
 )
 

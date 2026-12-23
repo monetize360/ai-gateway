@@ -83,3 +83,27 @@ func (p *UsagePublisher) PublishAlert(ctx context.Context, tenantID, key string,
 	_, _, _, err = ProduceSync(publishCtx, entry, key, payload)
 	return err
 }
+
+// PublishBalance produces one balance update (a wallet hold change that Redis already applied)
+// for MPilot's balance engine. The key is the wallet id so one wallet's changes stay ordered.
+func (p *UsagePublisher) PublishBalance(ctx context.Context, tenantID, key string, payload []byte) error {
+	if p == nil || p.pool == nil {
+		return fmt.Errorf("kafka balance publisher not configured")
+	}
+	if strings.TrimSpace(tenantID) == "" {
+		return fmt.Errorf("tenantID is required")
+	}
+	if len(payload) == 0 || len(payload) > MaxMessageBytes {
+		return fmt.Errorf("balance message is empty or exceeds max size")
+	}
+
+	publishCtx, cancel := context.WithTimeout(ctx, ProduceTimeout+2*time.Second)
+	defer cancel()
+
+	entry, err := p.pool.GetOrCreateBalance(tenantID)
+	if err != nil {
+		return err
+	}
+	_, _, _, err = ProduceSync(publishCtx, entry, key, payload)
+	return err
+}

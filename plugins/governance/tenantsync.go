@@ -193,7 +193,7 @@ func (p *GovernancePlugin) buildTenantGovernanceComponents(ctx context.Context, 
 		} else if snapshot != nil {
 			store, err = newEmptyLocalGovernanceStore(p.logger, configStore, p.modelCatalog)
 			if err == nil {
-				supplemental, supErr := store.loadSupplementalFromDatabase(ctx)
+				supplemental, supErr := store.loadSupplementalFromDatabaseFor(ctx, snapshot.LiveBalances)
 				if supErr != nil {
 					// Without these rows access control and alerts would be wrong;
 					// fall back to the full database load below.

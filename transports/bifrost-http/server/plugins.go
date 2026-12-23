@@ -102,16 +102,18 @@ func loadBuiltinPlugin(ctx context.Context, name string, pluginConfig any, bifro
 				return nil, fmt.Errorf("tenant_store.governance_cache is required: set enabled to true and provide address")
 			}
 			governanceConfig.RedisCache = &governance.RedisCacheConfig{
-				Address:        cacheConfig.Address,
-				Username:       cacheConfig.Username,
-				Password:       cacheConfig.Password,
-				Database:       cacheConfig.Database,
-				TLS:            cacheConfig.TLS,
-				KeyPrefix:      cacheConfig.KeyPrefix,
-				Channel:        cacheConfig.Channel,
-				LRUCapacity:    cacheConfig.LRUCapacity,
-				LRUTTL:         time.Duration(cacheConfig.LRUTTLSeconds) * time.Second,
-				ConnectTimeout: time.Duration(cacheConfig.ConnectTimeoutMS) * time.Millisecond,
+				Address:          cacheConfig.Address,
+				Username:         cacheConfig.Username,
+				Password:         cacheConfig.Password,
+				Database:         cacheConfig.Database,
+				TLS:              cacheConfig.TLS,
+				KeyPrefix:        cacheConfig.KeyPrefix,
+				Channel:          cacheConfig.Channel,
+				BalanceKeyPrefix: cacheConfig.BalanceKeyPrefix,
+				LRUCapacity:      cacheConfig.LRUCapacity,
+				LRUTTL:           time.Duration(cacheConfig.LRUTTLSeconds) * time.Second,
+				ConnectTimeout:   time.Duration(cacheConfig.ConnectTimeoutMS) * time.Millisecond,
+				Cluster:          cacheConfig.Cluster,
 			}
 		}
 		inMemoryStore := &GovernanceInMemoryStore{Config: bifrostConfig}
