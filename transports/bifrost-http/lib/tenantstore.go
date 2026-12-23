@@ -52,7 +52,7 @@ type GovernanceCacheFileConfig struct {
 	Channel       string `json:"channel,omitempty"`
 	LRUCapacity   int    `json:"lru_capacity,omitempty"`
 	LRUTTLSeconds int    `json:"lru_ttl_seconds,omitempty"`
-	// BalanceKeyPrefix is MPilot's live balance namespace (default "mpilot:balance").
+	// BalanceKeyPrefix is MPilot's live balance namespace (default "mpilot:rcounter").
 	BalanceKeyPrefix string `json:"balance_key_prefix,omitempty"`
 	ConnectTimeoutMS int    `json:"connect_timeout_ms,omitempty"`
 	// Cluster connects with a Redis Cluster client; address is then a comma separated seed node list.

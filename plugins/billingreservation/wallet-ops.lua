@@ -5,12 +5,15 @@
 -- and the wallet hold lifecycle (RESERVE, RELEASE, EXTEND, EXPIRE_DUE). Amounts are micro-units as
 -- decimal strings.
 --
--- KEYS[1] seeded marker; ARGV: 1 prefix, 2 now (ms), 3 operation, 4 JSON arguments, 5 id TTL seconds.
+-- KEYS[1] seeded marker; ARGV: 1 prefix, 2 now (ms), 3 operation, 4 JSON arguments,
+-- 5 id grace seconds: how long the hid: index of a hold outlives the hold's expiry,
+-- 6 expected seeded layout value ('1' when unbucketed, '<bucketCount>' when bucketed).
 -- Returns JSON. Failures are {err = CODE}: NOT_SEEDED, WALLET_NOT_FOUND, INSUFFICIENT,
 -- HOLD_NOT_FOUND, HOLD_CONFLICT, HOLD_NOT_ACTIVE.
 --
--- ADJUST      {w, d, g}                add signed d to the balance; g = 1 refuses to go below zero
---             -> {o, c, av}            opening, closing, available
+-- ADJUST      {w, d, g}                add signed d to the balance; g = 1 refuses to take the balance below zero,
+--                                      g = 2 refuses to take the available balance (balance less reserved) below zero
+--             -> {o, c, av, s}         opening, closing, available, wallet sequence
 -- RESERVE     {w, a, r, m, ov, exp, id}  hold m on wallet w for account a and request r
 --             -> {h = hold, rp = 1 when an identical ACTIVE hold already existed}
 -- RELEASE     {id, why}                why is RELEASE or EXPIRE; frees the reservation of an ACTIVE hold
@@ -23,9 +26,10 @@ local prefix = ARGV[1]
 local now = tonumber(ARGV[2])
 local op = ARGV[3]
 local args = cjson.decode(ARGV[4])
-local idTtl = tonumber(ARGV[5])
+local idGrace = tonumber(ARGV[5])
+local expectedLayout = ARGV[6]
 
-if redis.call('EXISTS', prefix .. 'seeded') == 0 then
+if redis.call('GET', prefix .. 'seeded') ~= expectedLayout then
   return cjson.encode({ err = 'NOT_SEEDED' })
 end
 
@@ -58,8 +62,21 @@ local function holdByHoldId(holdId)
   return holdKey(walletId, requestId), ref
 end
 
+-- The hid: index must outlive its hold, which stays ACTIVE until its expiry (and until the expiry
+-- job reaches it), so its TTL runs to the hold's expiry plus the grace period.
+local function idIndexTtl(expiryMillis)
+  local remainingSeconds = math.max(0, math.ceil((expiryMillis - now) / 1000))
+  return remainingSeconds + idGrace
+end
+
 local function setBalances(walletId, bal, res)
-  redis.call('HSET', walletKey(walletId), 'bal', fmt(bal), 'res', fmt(res), 'avail', fmt(bal - res))
+  local wkey = walletKey(walletId)
+  redis.call('HSET', wkey, 'bal', fmt(bal), 'res', fmt(res), 'avail', fmt(bal - res), 'lu', fmt(now))
+  local firstDirty = redis.call('HGET', wkey, 'fd')
+  if (not firstDirty) or tonumber(firstDirty) == 0 then
+    redis.call('HSET', wkey, 'fd', fmt(now))
+    redis.call('ZADD', prefix .. 'wd', 'NX', now, walletId)
+  end
 end
 
 local function dropHold(key, hold, ref)
@@ -67,21 +84,24 @@ local function dropHold(key, hold, ref)
   local v = redis.call('HMGET', walletKey(walletId), 'bal', 'res')
   setBalances(walletId, num(v[1]), num(v[2]) - num(hold.m))
   redis.call('DEL', key)
+  redis.call('DEL', prefix .. 'hid:' .. hold.id)
   redis.call('ZREM', prefix .. 'hx', ref)
 end
 
 if op == 'ADJUST' then
-  local v = redis.call('HMGET', walletKey(args.w), 'bal', 'res')
+  local v = redis.call('HMGET', walletKey(args.w), 'bal', 'res', 'sq')
   if not v[1] then return cjson.encode({ err = 'WALLET_NOT_FOUND' }) end
   local opening = num(v[1])
   local reserved = num(v[2])
   local delta = tonumber(args.d)
   local closing = opening + delta
-  if delta < 0 and args.g == 1 and closing < 0 then
+  if delta < 0 and ((args.g == 1 and closing < 0) or (args.g == 2 and closing - reserved < 0)) then
     return cjson.encode({ err = 'INSUFFICIENT' })
   end
   setBalances(args.w, closing, reserved)
-  return cjson.encode({ o = fmt(opening), c = fmt(closing), av = fmt(closing - reserved) })
+  local sequence = math.max(num(v[3]) + 1, now * 1000)
+  redis.call('HSET', walletKey(args.w), 'sq', fmt(sequence))
+  return cjson.encode({ o = fmt(opening), c = fmt(closing), av = fmt(closing - reserved), s = fmt(sequence) })
 
 elseif op == 'RESERVE' then
   local key = holdKey(args.w, args.r)
@@ -110,7 +130,7 @@ elseif op == 'RESERVE' then
     'amt', fmt(amount), 'over', (args.ov == 1) and '1' or '0', 'st', 'ACTIVE',
     'exp', fmt(args.exp), 'cat', fmt(now))
   redis.call('ZADD', prefix .. 'hx', args.exp, args.w .. ':' .. args.r)
-  redis.call('SET', prefix .. 'hid:' .. args.id, args.w .. ':' .. args.r, 'EX', idTtl)
+  redis.call('SET', prefix .. 'hid:' .. args.id, args.w .. ':' .. args.r, 'EX', idIndexTtl(tonumber(args.exp)))
   return cjson.encode({ h = holdObject(key) })
 
 elseif op == 'RELEASE' then
@@ -132,6 +152,7 @@ elseif op == 'EXTEND' then
   local expiry = math.max(tonumber(hold.exp), tonumber(args.exp))
   redis.call('HSET', key, 'exp', fmt(expiry))
   redis.call('ZADD', prefix .. 'hx', expiry, ref)
+  redis.call('SET', prefix .. 'hid:' .. args.id, ref, 'EX', idIndexTtl(expiry))
   hold.exp = fmt(expiry)
   return cjson.encode({ h = hold })
 

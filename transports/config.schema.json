@@ -890,6 +890,19 @@
             "tls": { "type": "boolean" },
             "key_prefix": { "type": "string" },
             "channel": { "type": "string" },
+            "balance_key_prefix": {
+              "type": "string",
+              "description": "MPilot's live balance namespace (app.rating.redis-counter.key-prefix). Default mpilot:rcounter."
+            },
+            "cluster": {
+              "type": "boolean",
+              "description": "Connect with a Redis Cluster client. address is then a comma separated seed node list."
+            },
+            "tenant_hash_tag": {
+              "type": "boolean",
+              "default": true,
+              "description": "Read keys as <prefix>:tenant:{<tenant>}:... Must match MPilot's app.ai-gateway.governance-cache.hash-tag-enabled. Default true."
+            },
             "lru_capacity": { "type": "integer", "minimum": 1 },
             "lru_ttl_seconds": { "type": "integer", "minimum": 1 },
             "connect_timeout_ms": { "type": "integer", "minimum": 1 }

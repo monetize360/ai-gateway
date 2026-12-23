@@ -25,25 +25,28 @@ import (
 var walletOpsScript string
 
 const (
-	defaultBalanceKeyPrefix = "mpilot:balance"
-	// holdIDLifetime is how long Redis resolves a hold id to its wallet and request (MPilot uses 2 days).
-	holdIDLifetime    = 48 * time.Hour
+	// defaultBalanceKeyPrefix and defaultBalanceBucketCount are MPilot's own defaults.
+	defaultBalanceKeyPrefix   = "mpilot:rcounter"
+	defaultBalanceBucketCount = 48
+	// holdIDGrace is how long Redis resolves a hold id after the hold's expiry (MPilot uses 2 days).
+	holdIDGrace       = 48 * time.Hour
 	microUnitsPerUnit = 1_000_000
 
 	defaultBalancePublishTimeoutMS = 2000
 	balancePublishAttempts         = 2
+	redisReleaseAttempts           = 2
 
 	maxBalanceBucketCount = 256
 	holdBucketTagMask     = 0x4d36
 )
 
-// errRedisBalancesUnavailable means this call cannot run against Redis (the tenant is not seeded,
-// the hold is not in Redis, or no balance publisher is wired). The caller falls back to MPilot's
-// wallet-hold API, which seeds the tenant and serves holds that still live in Postgres.
+// errRedisBalancesUnavailable means this call cannot run against Redis (the tenant is not seeded for
+// the configured bucket count, the hold is not in Redis, or no balance publisher is wired). The caller
+// falls back to MPilot's wallet-hold API, which works on Postgres only and never changes Redis.
 var errRedisBalancesUnavailable = errors.New("live balances are not available in Redis for this call")
 
 // BalanceRedisConfig points the plugin at the Redis that holds MPilot's live wallet balances
-// (MPilot app.rating.redis-balance.*). When set, holds are reserved and released there directly
+// (MPilot app.rating.redis-counter.*). When set, holds are reserved and released there directly
 // instead of through the wallet-hold API.
 type BalanceRedisConfig struct {
 	Address  *schemas.EnvVar `json:"address"`
@@ -51,13 +54,14 @@ type BalanceRedisConfig struct {
 	Password *schemas.EnvVar `json:"password,omitempty"`
 	Database int             `json:"database,omitempty"`
 	TLS      bool            `json:"tls,omitempty"`
-	// KeyPrefix must equal MPilot's app.rating.redis-balance.key-prefix (default "mpilot:balance").
+	// KeyPrefix must equal MPilot's app.rating.redis-counter.key-prefix (default "mpilot:rcounter").
 	KeyPrefix string `json:"key_prefix,omitempty"`
 	// PublishTimeoutMS bounds the Kafka send of a balance update (default 2000).
 	PublishTimeoutMS int `json:"publish_timeout_ms,omitempty"`
 	// Cluster connects with a Redis Cluster client; address is then a comma separated seed node list.
 	Cluster bool `json:"cluster,omitempty"`
 	// BucketCount must match MPilot's app.rating.redis-counter.bucket-count (1 = {tenant}, >1 = {tenant:b}).
+	// Defaults to 48, like MPilot. On a mismatch the script reports the tenant as not seeded.
 	BucketCount int `json:"bucket_count,omitempty"`
 }
 
@@ -98,6 +102,7 @@ type walletOpHold struct {
 	RequestID string `json:"r"`
 	Amount    string `json:"m"`
 	Status    string `json:"st"`
+	ExpiresAt string `json:"exp"`
 }
 
 type walletOpResult struct {
@@ -159,8 +164,10 @@ func newRedisHoldStore(config *BalanceRedisConfig) (*redisHoldStore, error) {
 		keyPrefix = defaultBalanceKeyPrefix
 	}
 	bucketCount := config.BucketCount
-	if bucketCount <= 1 {
-		bucketCount = 1
+	if bucketCount == 0 {
+		bucketCount = defaultBalanceBucketCount
+	} else if bucketCount < 0 {
+		return nil, fmt.Errorf("balance_redis.bucket_count must not be negative, got %d", bucketCount)
 	} else if bucketCount > maxBalanceBucketCount {
 		return nil, fmt.Errorf("balance_redis.bucket_count must be <= %d, got %d", maxBalanceBucketCount, bucketCount)
 	}
@@ -188,7 +195,8 @@ func (s *redisHoldStore) run(ctx context.Context, prefix, operation string, argu
 		return nil, &holdError{status: http.StatusInternalServerError, message: "encode wallet operation: " + err.Error()}
 	}
 	raw, err := s.script.Run(ctx, s.client, []string{prefix + "seeded"},
-		prefix, time.Now().UnixMilli(), operation, string(argumentsJSON), int64(holdIDLifetime.Seconds())).Text()
+		prefix, time.Now().UnixMilli(), operation, string(argumentsJSON), int64(holdIDGrace.Seconds()),
+		strconv.Itoa(s.bucketCount)).Text()
 	if err != nil {
 		return nil, &holdError{status: http.StatusServiceUnavailable, message: "live balance store: " + err.Error()}
 	}
@@ -210,17 +218,19 @@ func (s *redisHoldStore) resolveHoldPrefix(ctx context.Context, tenantID, holdID
 	if s.bucketCount <= 1 {
 		return s.bucketPrefix(tenantID, -1), true, nil
 	}
+	// The directory wins over the bucket in the hold id: a hold that moved together with its wallet
+	// still names the bucket it left.
+	directoryBucket, err := s.client.HGet(ctx, s.bucketPrefix(tenantID, -1)+"hb", holdID).Result()
+	if err == nil {
+		return s.keyPrefix + ":{" + tenantID + ":" + directoryBucket + "}:", true, nil
+	}
+	if !errors.Is(err, redis.Nil) {
+		return "", false, &holdError{status: http.StatusServiceUnavailable, message: "live balance store: " + err.Error()}
+	}
 	if bucket := extractHoldBucket(holdID, s.bucketCount); bucket >= 0 {
 		return s.bucketPrefix(tenantID, bucket), true, nil
 	}
-	legacyTag, err := s.client.HGet(ctx, s.keyPrefix+":{"+tenantID+"}:hb", holdID).Result()
-	if errors.Is(err, redis.Nil) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, &holdError{status: http.StatusServiceUnavailable, message: "live balance store: " + err.Error()}
-	}
-	return s.keyPrefix + ":{" + tenantID + ":" + legacyTag + "}:", true, nil
+	return "", false, nil
 }
 
 // reserve creates an ACTIVE hold, or returns the identical one that already exists for the request.
@@ -401,7 +411,7 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 		return "", holdErrorStatus(err), err
 	}
 	if replay {
-		return hold.ID, http.StatusOK, nil
+		return p.republishHold(ctx, publisher, tenantID, payload, hold, amountMicro)
 	}
 	expiresAtMillis := time.Now().Add(time.Duration(payload.TTLSeconds) * time.Second).UnixMilli()
 	create := balanceUpdateMessage{
@@ -427,6 +437,50 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 	return hold.ID, http.StatusCreated, nil
 }
 
+// republishHold sends the CREATE of a hold that already existed, because the call that created it may
+// have stopped before publishing. MPilot ignores a CREATE for a hold it already has. The reserved delta
+// is zero because this call reserved nothing. The hold is kept when publishing fails: the call that
+// created it may be using it.
+func (p *Plugin) republishHold(
+	ctx context.Context, publisher BalanceEventPublisher, tenantID string, payload reserveRequest,
+	hold *walletOpHold, amountMicro int64,
+) (string, int, error) {
+	expiresAtMillis, err := strconv.ParseInt(hold.ExpiresAt, 10, 64)
+	if err != nil {
+		return "", http.StatusServiceUnavailable, fmt.Errorf("hold %s has an unreadable expiry %q: %w", hold.ID, hold.ExpiresAt, err)
+	}
+	create := balanceUpdateMessage{
+		Reason: "HOLD_RESERVE", Kind: "WALLET", TenantID: tenantID,
+		OccurredAtMillis: time.Now().UnixMilli(), WalletID: payload.WalletID,
+		HoldChanges: []holdChange{{
+			Operation: "CREATE", HoldID: hold.ID, AccountID: payload.AccountID,
+			RequestID: payload.RequestID, AmountMicro: amountMicro, ExpiresAtMillis: &expiresAtMillis,
+		}},
+	}
+	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {
+		return "", http.StatusServiceUnavailable, fmt.Errorf("publish balance update: %w", err)
+	}
+	return hold.ID, http.StatusOK, nil
+}
+
+// releaseHoldWithRetry releases the hold even when the request was cancelled, and tries again when Redis
+// fails: the wallet-hold API cannot free a hold that is in Redis. Repeating is safe, because a hold that
+// the first attempt did release is no longer found.
+func (p *Plugin) releaseHoldWithRetry(ctx context.Context, tenantID, holdID string) (*walletOpHold, error) {
+	var hold *walletOpHold
+	var err error
+	for attempt := 0; attempt < redisReleaseAttempts; attempt++ {
+		redisCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx),
+			time.Duration(p.config.TimeoutMS)*time.Millisecond)
+		hold, err = p.redisHolds.release(redisCtx, tenantID, holdID)
+		cancel()
+		if err == nil || errors.Is(err, errRedisBalancesUnavailable) || holdErrorStatus(err) != http.StatusServiceUnavailable {
+			break
+		}
+	}
+	return hold, err
+}
+
 // releaseInRedis releases the hold in Redis and publishes the balance update. It returns
 // errRedisBalancesUnavailable when the hold is not in Redis, so the HTTP API can release it.
 func (p *Plugin) releaseInRedis(ctx context.Context, tenantID, holdID string) (int, error) {
@@ -434,9 +488,7 @@ func (p *Plugin) releaseInRedis(ctx context.Context, tenantID, holdID string) (i
 	if p.redisHolds == nil || publisher == nil {
 		return 0, errRedisBalancesUnavailable
 	}
-	redisCtx, cancel := context.WithTimeout(ctx, time.Duration(p.config.TimeoutMS)*time.Millisecond)
-	hold, err := p.redisHolds.release(redisCtx, tenantID, holdID)
-	cancel()
+	hold, err := p.releaseHoldWithRetry(ctx, tenantID, holdID)
 	if err != nil {
 		return holdErrorStatus(err), err
 	}

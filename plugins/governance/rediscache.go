@@ -18,8 +18,8 @@ import (
 
 const (
 	defaultGovernanceCachePrefix = "mpilot:ai-gateway:governance"
-	// defaultBalanceKeyPrefix is MPilot's live balance namespace (app.rating.redis-balance.key-prefix).
-	defaultBalanceKeyPrefix       = "mpilot:balance"
+	// defaultBalanceKeyPrefix is MPilot's live balance namespace (app.rating.redis-counter.key-prefix).
+	defaultBalanceKeyPrefix       = "mpilot:rcounter"
 	defaultGovernanceCacheChannel = "mpilot:ai-gateway:governance:changed"
 )
 
@@ -34,7 +34,7 @@ type RedisCacheConfig struct {
 	KeyPrefix string
 	Channel   string
 	// BalanceKeyPrefix is where MPilot keeps live wallet balances and budget spend
-	// (default "mpilot:balance"); a tenant with a "<prefix>:{<tenant>}:seeded" key is on Redis balances.
+	// (default "mpilot:rcounter"); a tenant with a "<prefix>:{<tenant>}:seeded" key is on Redis balances.
 	BalanceKeyPrefix string
 	LRUCapacity      int
 	LRUTTL           time.Duration
@@ -280,11 +280,14 @@ func (c *redisGovernanceCache) load(ctx context.Context, tenantID string) (*redi
 }
 
 // liveBalances reports whether MPilot keeps the tenant's balances in Redis, which it marks with
-// the "seeded" key of the tenant's balance namespace.
+// the "seeded" key of the tenant's balance namespace. MPilot writes that key to the same Redis as the
+// governance keys. A failed read is an error, not "false": treating the tenant as not live would make
+// the gateway use lagging Postgres spend and reset budget periods that MPilot owns.
 func (c *redisGovernanceCache) liveBalances(ctx context.Context, tenantID string) (bool, error) {
-	exists, err := c.client.Exists(ctx, c.balancePrefix+":{"+tenantID+"}:seeded").Result()
+	seededKey := c.balancePrefix + ":{" + tenantID + "}:seeded"
+	exists, err := c.client.Exists(ctx, seededKey).Result()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("read live balance marker %s (the governance Redis user needs read access to it): %w", seededKey, err)
 	}
 	return exists > 0, nil
 }
