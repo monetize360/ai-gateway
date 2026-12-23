@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +36,7 @@ const (
 	defaultBalancePublishTimeoutMS = 2000
 	balancePublishAttempts         = 2
 	redisReleaseAttempts           = 2
+	giveUpAttempts                 = 4
 	sharedHoldAttempts             = 3
 
 	maxBalanceBucketCount = 256
@@ -292,59 +294,91 @@ func (s *redisHoldStore) reserve(
 	}
 }
 
-// extraUsersKey counts the replayed requests that use a hold besides its creator. A request that gives
-// the hold up lowers the count, so the hold has count+1 users. It is in the slot of the hold.
-func extraUsersKey(prefix, holdID string) string { return prefix + "hs:" + holdID }
+// creatorLeft is the member of a hold's user set that says its creator gave the hold up.
+const creatorLeft = "creator-left"
+
+// holdUse is one request's use of a hold. userToken is empty for the request that created the hold.
+type holdUse struct {
+	hold      *walletOpHold
+	userToken string
+}
+
+// holdUsersKey is the set of replayed requests that use a hold besides its creator, in the slot of the
+// hold. It holds one token per request and not a count, because the Redis client resends a command whose
+// reply was lost: adding or removing a token twice changes nothing.
+func holdUsersKey(prefix, holdID string) string { return prefix + "hu:" + holdID }
 
 // reserveOrShare is reserve for callers that give the hold up when publishing it fails. A replayed hold
-// gets one more user, which stops the others from releasing it (see giveUp), and is then read again,
-// because its last user may have released it just before it was counted.
+// gets this request's token, which stops the others from releasing it (see giveUp), and is then read
+// again, because its last user may have released it just before the token was written. When an error is
+// returned together with a use, the token may be written and the caller must give that use up.
 func (s *redisHoldStore) reserveOrShare(
 	ctx context.Context, tenantID string, funding TenantFunding, requestID string, amountMicro int64, ttl time.Duration,
-) (hold *walletOpHold, replay bool, err error) {
+) (*holdUse, error) {
 	prefix := s.bucketPrefix(tenantID, accountBucket(funding.AccountID, s.bucketCount))
-	joinedHoldID := ""
+	var joined *holdUse
 	for attempt := 0; attempt < sharedHoldAttempts; attempt++ {
-		hold, replay, err = s.reserve(ctx, tenantID, funding, requestID, amountMicro, ttl)
-		if err != nil || !replay || hold.ID == joinedHoldID {
-			return hold, replay, err
+		hold, replay, err := s.reserve(ctx, tenantID, funding, requestID, amountMicro, ttl)
+		if err != nil {
+			return joined, err
 		}
-		usersKey := extraUsersKey(prefix, hold.ID)
+		if !replay {
+			return &holdUse{hold: hold}, nil
+		}
+		if joined != nil && hold.ID == joined.hold.ID {
+			return &holdUse{hold: hold, userToken: joined.userToken}, nil
+		}
+		// A hold joined earlier in this loop is gone, so its token needs no removal.
+		joined = &holdUse{hold: hold, userToken: newHoldID(-1)}
+		usersKey := holdUsersKey(prefix, hold.ID)
 		if _, err := s.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-			pipe.Incr(ctx, usersKey)
+			pipe.SAdd(ctx, usersKey, joined.userToken)
 			pipe.Expire(ctx, usersKey, ttl)
 			return nil
 		}); err != nil {
-			return nil, false, balanceStoreError(err)
+			return joined, balanceStoreError(err)
 		}
-		joinedHoldID = hold.ID
 	}
-	return nil, false, &holdError{status: http.StatusServiceUnavailable,
+	return joined, &holdError{status: http.StatusServiceUnavailable,
 		message: "the hold of request " + requestID + " keeps changing"}
 }
 
 // giveUp ends one request's use of a hold whose balance update it could not publish. The last user
-// releases the hold; until then only the count goes down. WATCH makes the check and the change one step,
-// so it is repeated when another request joined or left in between, until ctx ends.
-func (s *redisHoldStore) giveUp(ctx context.Context, tenantID, accountID, holdID string) error {
+// releases the hold; until then only the set of users changes. WATCH makes the check and the change one
+// step, so it is repeated when another request joined or left in between, until ctx ends. Giving the same
+// use up twice is safe, so a Redis failure is tried again too: outside a cluster the client does not
+// retry a WATCH transaction itself.
+func (s *redisHoldStore) giveUp(ctx context.Context, tenantID, accountID string, use *holdUse) error {
+	holdID := use.hold.ID
 	prefix := s.bucketPrefix(tenantID, accountBucket(accountID, s.bucketCount))
-	usersKey := extraUsersKey(prefix, holdID)
+	usersKey := holdUsersKey(prefix, holdID)
 	scriptArguments, err := s.scriptArguments(prefix, "RELEASE", map[string]any{"id": holdID, "why": "RELEASE"})
 	if err != nil {
 		return err
 	}
+	failures := 0
 	for {
 		var releaseCommand *redis.Cmd
 		err := s.client.Watch(ctx, func(tx *redis.Tx) error {
 			releaseCommand = nil
-			extraUsers, err := tx.Get(ctx, usersKey).Int64()
-			if err != nil && !errors.Is(err, redis.Nil) {
+			members, err := tx.SMembers(ctx, usersKey).Result()
+			if err != nil {
 				return err
 			}
+			isCreator := use.userToken == ""
+			usedByOthers := !isCreator && !slices.Contains(members, creatorLeft)
+			for _, member := range members {
+				if member != creatorLeft && member != use.userToken {
+					usedByOthers = true
+				}
+			}
 			_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-				if extraUsers > 0 {
-					pipe.Decr(ctx, usersKey)
-				} else {
+				switch {
+				case usedByOthers && isCreator:
+					pipe.SAdd(ctx, usersKey, creatorLeft)
+				case usedByOthers:
+					pipe.SRem(ctx, usersKey, use.userToken)
+				default:
 					releaseCommand = s.script.Eval(ctx, pipe, []string{prefix + "seeded"}, scriptArguments...)
 				}
 				return nil
@@ -355,6 +389,10 @@ func (s *redisHoldStore) giveUp(ctx context.Context, tenantID, accountID, holdID
 			continue
 		}
 		if err != nil {
+			failures++
+			if failures < giveUpAttempts && ctx.Err() == nil {
+				continue
+			}
 			return balanceStoreError(err)
 		}
 		if releaseCommand == nil {
@@ -547,15 +585,19 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 	}
 	// Cancelling halfway could leave a hold in Redis that no caller knows about.
 	redisCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(p.config.TimeoutMS)*time.Millisecond)
-	hold, replay, err := p.redisHolds.reserveOrShare(redisCtx, tenantID,
+	use, err := p.redisHolds.reserveOrShare(redisCtx, tenantID,
 		TenantFunding{AccountID: payload.AccountID, WalletID: payload.WalletID},
 		payload.RequestID, amountMicro, time.Duration(payload.TTLSeconds)*time.Second)
 	cancel()
 	if err != nil {
+		if use != nil {
+			p.giveUpHold(ctx, tenantID, payload.AccountID, use)
+		}
 		return "", holdErrorStatus(err), err
 	}
-	if replay {
-		return p.republishHold(ctx, publisher, tenantID, payload, hold, amountMicro)
+	hold := use.hold
+	if use.userToken != "" {
+		return p.republishHold(ctx, publisher, tenantID, payload, use, amountMicro)
 	}
 	expiresAtMillis := time.Now().Add(time.Duration(payload.TTLSeconds) * time.Second).UnixMilli()
 	create := balanceUpdateMessage{
@@ -568,20 +610,21 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 		}},
 	}
 	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {
-		p.giveUpHold(ctx, tenantID, payload.AccountID, hold.ID)
+		p.giveUpHold(ctx, tenantID, payload.AccountID, use)
 		return "", http.StatusServiceUnavailable, fmt.Errorf("publish balance update: %w", err)
 	}
 	return hold.ID, http.StatusCreated, nil
 }
 
-// giveUpHold takes a hold whose balance update failed back out of Redis, unless another request with the
-// same id uses it. No balance event is sent, because Postgres never learned of the hold.
-func (p *Plugin) giveUpHold(ctx context.Context, tenantID, accountID, holdID string) {
+// giveUpHold takes a hold that this request could not confirm or publish back out of Redis, unless
+// another request with the same id uses it. No balance event is sent, because this request never told
+// Postgres of the hold.
+func (p *Plugin) giveUpHold(ctx context.Context, tenantID, accountID string, use *holdUse) {
 	redisCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(p.config.TimeoutMS)*time.Millisecond)
 	defer cancel()
-	if err := p.redisHolds.giveUp(redisCtx, tenantID, accountID, holdID); err != nil {
-		p.logger.Error("billing reservation: hold %s is reserved in Redis but its balance update failed and it "+
-			"could not be released (it expires at its TTL): %v", holdID, err)
+	if err := p.redisHolds.giveUp(redisCtx, tenantID, accountID, use); err != nil {
+		p.logger.Error("billing reservation: request could not use hold %s and could not give it up "+
+			"in Redis (it expires at its TTL): %v", use.hold.ID, err)
 	}
 }
 
@@ -592,11 +635,12 @@ func (p *Plugin) giveUpHold(ctx context.Context, tenantID, accountID, holdID str
 // no other request uses it.
 func (p *Plugin) republishHold(
 	ctx context.Context, publisher BalanceEventPublisher, tenantID string, payload reserveRequest,
-	hold *walletOpHold, amountMicro int64,
+	use *holdUse, amountMicro int64,
 ) (string, int, error) {
+	hold := use.hold
 	expiresAtMillis, err := strconv.ParseInt(hold.ExpiresAt, 10, 64)
 	if err != nil {
-		p.giveUpHold(ctx, tenantID, payload.AccountID, hold.ID)
+		p.giveUpHold(ctx, tenantID, payload.AccountID, use)
 		return "", http.StatusServiceUnavailable, fmt.Errorf("hold %s has an unreadable expiry %q: %w", hold.ID, hold.ExpiresAt, err)
 	}
 	create := balanceUpdateMessage{
@@ -608,7 +652,7 @@ func (p *Plugin) republishHold(
 		}},
 	}
 	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {
-		p.giveUpHold(ctx, tenantID, payload.AccountID, hold.ID)
+		p.giveUpHold(ctx, tenantID, payload.AccountID, use)
 		return "", http.StatusServiceUnavailable, fmt.Errorf("publish balance update: %w", err)
 	}
 	return hold.ID, http.StatusOK, nil
