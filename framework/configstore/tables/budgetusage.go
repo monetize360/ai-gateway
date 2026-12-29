@@ -26,6 +26,11 @@ type TableBudgetUsage struct {
 	UserID     *string `gorm:"column:user_id;type:uuid;index" json:"user_id,omitempty"`
 	OrgUnitID  *string `gorm:"column:org_unit_id;type:uuid;index" json:"org_unit_id,omitempty"`
 
+	// ScopedAccountID is the account a service / provider / contract / user / org-unit budget
+	// belongs to: only that account's requests are limited by it. It is empty on an account budget
+	// and on older rows, which limit every account.
+	ScopedAccountID *string `gorm:"column:scoped_account_id;type:uuid;index" json:"scoped_account_id,omitempty"`
+
 	SystemColumns
 }
 

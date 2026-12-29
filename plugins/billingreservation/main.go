@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -68,6 +70,10 @@ type Config struct {
 	TenantFunding          map[string]TenantFunding `json:"tenant_funding"`
 	Authorization          *schemas.EnvVar          `json:"authorization,omitempty"`
 	AdditionalHeaders      map[string]string        `json:"additional_headers,omitempty"`
+	// BalanceRedis, when set, reserves and releases holds directly in the Redis that holds MPilot's
+	// live wallet balances. base_url stays required: the wallet-hold API serves every call that
+	// cannot run in Redis (an unseeded tenant, or a hold that still lives in Postgres).
+	BalanceRedis *BalanceRedisConfig `json:"balance_redis,omitempty"`
 }
 
 // TenantFunding maps a tenant to the prepaid wallet rating will charge.
@@ -101,6 +107,7 @@ type estimate struct {
 
 type reservation struct {
 	ID        string
+	TenantID  string
 	RequestID string
 	Amount    string
 	Resource  string
@@ -128,6 +135,11 @@ type Plugin struct {
 	client  *http.Client
 	catalog *modelcatalog.ModelCatalog
 	logger  schemas.Logger
+
+	// redisHolds is set when balance_redis is configured.
+	redisHolds       *redisHoldStore
+	publisherMu      sync.RWMutex
+	balancePublisher BalanceEventPublisher
 }
 
 func Init(config *Config, catalog *modelcatalog.ModelCatalog, logger schemas.Logger) (*Plugin, error) {
@@ -171,9 +183,18 @@ func Init(config *Config, catalog *modelcatalog.ModelCatalog, logger schemas.Log
 		normalized.AdditionalHeaders = make(map[string]string)
 	}
 
+	var redisHolds *redisHoldStore
+	if normalized.BalanceRedis != nil {
+		redisHolds, err = newRedisHoldStore(normalized.BalanceRedis)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return &Plugin{
-		config:  normalized,
-		baseURL: baseURL,
+		redisHolds: redisHolds,
+		config:     normalized,
+		baseURL:    baseURL,
 		client: &http.Client{
 			Timeout: time.Duration(normalized.TimeoutMS) * time.Millisecond,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -242,7 +263,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		if !ok {
 			return p.rejectOrSkip(req, "tenant funding configuration is unavailable for balance reservation")
 		}
-		status, replaceErr := p.replaceHold(ctx, existing, funding, requestID, amount, resource)
+		status, replaceErr := p.replaceHold(ctx, existing, funding, tenantID, requestID, amount, resource)
 		if replaceErr != nil {
 			if p.failClosed() {
 				// Allow cheaper remaining fallbacks to try. A failed release leaves the
@@ -260,7 +281,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	}
 	// One reserve creates an ACTIVE hold. Rating captures it when InferenceUsage
 	// carries this same request ID. There is no follow-up start or settle call.
-	holdID, status, err := p.reserve(ctx, p.reservePayload(funding, requestID, amount))
+	holdID, status, err := p.reserve(ctx, tenantID, p.reservePayload(funding, requestID, amount))
 	if err != nil {
 		if p.failClosed() {
 			return req, &schemas.LLMPluginShortCircuit{Error: reservationError(status, err.Error())}, nil
@@ -272,7 +293,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	// without changing Bifrost's request ID. Governance continues to publish that
 	// unchanged ID in InferenceUsage, which MPilot Rating uses for capture.
 	ctx.SetValue(reservationContextKey, &reservation{
-		ID: holdID, RequestID: requestID, Amount: amount, Resource: resource,
+		ID: holdID, TenantID: tenantID, RequestID: requestID, Amount: amount, Resource: resource,
 	})
 	return req, nil, nil
 }
@@ -301,7 +322,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.Bifros
 	if existing == nil || existing.Released || existing.ID == "" {
 		return result, bifrostErr, nil
 	}
-	if _, err := p.release(ctx, existing.ID, existing.RequestID); err != nil {
+	if _, err := p.release(ctx, existing.TenantID, existing.ID, existing.RequestID); err != nil {
 		p.logger.Warn("billing reservation release skipped: %v", err)
 		return result, bifrostErr, nil
 	}
@@ -311,6 +332,9 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.Bifros
 }
 
 func (p *Plugin) Cleanup() error {
+	if p.redisHolds != nil {
+		_ = p.redisHolds.close()
+	}
 	if transport, ok := p.client.Transport.(*http.Transport); ok {
 		transport.CloseIdleConnections()
 	}
@@ -888,7 +912,17 @@ func scaleAllowance(allowance, count int) int {
 	return scaled
 }
 
-func (p *Plugin) reserve(ctx context.Context, payload reserveRequest) (string, int, error) {
+// reserve places a hold in Redis when balance_redis is configured, and through the wallet-hold API
+// otherwise or when the call cannot run in Redis.
+func (p *Plugin) reserve(ctx context.Context, tenantID string, payload reserveRequest) (string, int, error) {
+	holdID, status, err := p.reserveInRedis(ctx, tenantID, payload)
+	if !errors.Is(err, errRedisBalancesUnavailable) {
+		return holdID, status, err
+	}
+	return p.reserveOverHTTP(ctx, payload)
+}
+
+func (p *Plugin) reserveOverHTTP(ctx context.Context, payload reserveRequest) (string, int, error) {
 	body, status, err := p.post(ctx, p.config.ReservePath, payload.RequestID, payload.RequestID, payload)
 	if err != nil {
 		return "", status, err
@@ -905,23 +939,33 @@ func (p *Plugin) reserve(ctx context.Context, payload reserveRequest) (string, i
 // replaceHold releases the current ACTIVE hold and reserves the full new amount
 // on the same request ID. The in-memory hold is cleared once release succeeds, so
 // a failed re-reserve cannot be reused by a later fallback.
-func (p *Plugin) replaceHold(ctx *schemas.BifrostContext, existing *reservation, funding TenantFunding, requestID, amount, resource string) (int, error) {
-	status, err := p.release(ctx, existing.ID, requestID)
+func (p *Plugin) replaceHold(ctx *schemas.BifrostContext, existing *reservation, funding TenantFunding, tenantID, requestID, amount, resource string) (int, error) {
+	status, err := p.release(ctx, tenantID, existing.ID, requestID)
 	if err != nil {
 		return status, err
 	}
 	ctx.SetValue(reservationContextKey, nil)
-	holdID, status, err := p.reserve(ctx, p.reservePayload(funding, requestID, amount))
+	holdID, status, err := p.reserve(ctx, tenantID, p.reservePayload(funding, requestID, amount))
 	if err != nil {
 		return status, err
 	}
 	ctx.SetValue(reservationContextKey, &reservation{
-		ID: holdID, RequestID: requestID, Amount: amount, Resource: resource,
+		ID: holdID, TenantID: tenantID, RequestID: requestID, Amount: amount, Resource: resource,
 	})
 	return status, nil
 }
 
-func (p *Plugin) release(ctx context.Context, holdID, requestID string) (int, error) {
+// release frees a hold in Redis when balance_redis is configured and the hold lives there, and
+// through the wallet-hold API otherwise.
+func (p *Plugin) release(ctx context.Context, tenantID, holdID, requestID string) (int, error) {
+	status, err := p.releaseInRedis(ctx, tenantID, holdID)
+	if !errors.Is(err, errRedisBalancesUnavailable) {
+		return status, err
+	}
+	return p.releaseOverHTTP(ctx, holdID, requestID)
+}
+
+func (p *Plugin) releaseOverHTTP(ctx context.Context, holdID, requestID string) (int, error) {
 	path := strings.TrimRight(p.config.ReservePath, "/") + "/" + url.PathEscape(holdID) + "/release"
 	// PostLLMHook releases after the caller has cancelled. post derives its
 	// deadline from this parent, so a cancelled context fails the call before

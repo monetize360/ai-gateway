@@ -25,6 +25,7 @@ import (
 	dynamicPlugins "github.com/maximhq/bifrost/framework/plugins"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/maximhq/bifrost/framework/tracing"
+	"github.com/maximhq/bifrost/plugins/billingreservation"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/plugins/logging"
 	"github.com/maximhq/bifrost/plugins/prompts"
@@ -1111,8 +1112,26 @@ func (s *BifrostHTTPServer) updatePluginErrorStatus(name, step string, originalE
 	return originalErr
 }
 
+// wireKafkaPublishers attaches the Kafka publishers to a plugin that publishes usage or balance updates.
+// It does nothing for other plugins, or when Kafka is not set up (no tenant store, or still starting).
+func (s *BifrostHTTPServer) wireKafkaPublishers(plugin schemas.BasePlugin) {
+	if s.KafkaIngestHandler == nil {
+		return
+	}
+	switch typedPlugin := plugin.(type) {
+	case *governance.GovernancePlugin:
+		typedPlugin.SetUsageEventPublisher(s.KafkaIngestHandler.UsagePublisher())
+		logger.Info("governance InferenceUsage kafka publisher wired")
+	case *billingreservation.Plugin:
+		typedPlugin.SetBalanceEventPublisher(s.KafkaIngestHandler.UsagePublisher())
+		logger.Info("billing reservation balance-update kafka publisher wired")
+	}
+}
+
 // SyncLoadedPlugin syncs a loaded plugin to the Bifrost client and updates the plugin status
 func (s *BifrostHTTPServer) SyncLoadedPlugin(ctx context.Context, name string, plugin schemas.BasePlugin, placement *schemas.PluginPlacement, order *int) error {
+	// Startup wires the publishers only once, so a new instance needs them before it takes requests.
+	s.wireKafkaPublishers(plugin)
 	// 2. Register (replaces old version atomically)
 	if err := s.Config.ReloadPlugin(plugin); err != nil {
 		return s.updatePluginErrorStatus(plugin.GetName(), "registering", err)
@@ -1715,8 +1734,10 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		kafkaSchemaCache := kafkainject.NewSchemaCache(s.Config.Registry())
 		s.KafkaIngestHandler = handlers.NewKafkaIngestHandlerWithPool(s.Config.Registry(), kafkaPool, kafkaSchemaCache)
 		if govPlugin, govErr := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName); govErr == nil {
-			govPlugin.SetUsageEventPublisher(s.KafkaIngestHandler.UsagePublisher())
-			logger.Info("governance InferenceUsage kafka publisher wired")
+			s.wireKafkaPublishers(govPlugin)
+		}
+		if reservationPlugin, reservationErr := lib.FindPluginAs[*billingreservation.Plugin](s.Config, billingreservation.PluginName); reservationErr == nil {
+			s.wireKafkaPublishers(reservationPlugin)
 		}
 		if len(s.Config.TenantStore.AdminJWTKey) > 0 {
 			ingestAuth := handlers.NewIngestAuthMiddleware(s.Config.TenantStore.AdminJWTKey)

@@ -213,7 +213,7 @@ func (p *GovernancePlugin) refreshTenantFromRedis(ctx context.Context, tenantID 
 		return false, err
 	}
 	if snapshot.Version != localStore.RedisVersion() {
-		supplemental, supErr := localStore.loadSupplementalFromDatabase(refreshCtx)
+		supplemental, supErr := localStore.loadSupplementalFromDatabaseFor(refreshCtx, snapshot.LiveBalances)
 		if supErr != nil {
 			// Keep serving the current view rather than one with access-control
 			// rows wiped; the next refresh retries.
@@ -340,7 +340,8 @@ func (p *GovernancePlugin) refreshAllTenantSpend() {
 		if !ok || !ok2 || comp == nil || !comp.needsSpendRefresh() {
 			return true
 		}
-		if store, ok := comp.store.(*LocalGovernanceStore); ok && store.configStore != nil {
+		// A tenant on Redis balances gets its spend from the Redis envelopes, not Postgres.
+		if store, ok := comp.store.(*LocalGovernanceStore); ok && store.configStore != nil && !store.redisBalances.Load() {
 			targets = append(targets, target{tenantID: tenantID, comp: comp, store: store})
 		}
 		return true

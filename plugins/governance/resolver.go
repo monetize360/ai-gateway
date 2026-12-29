@@ -205,6 +205,11 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 		}
 	}
 
+	// The virtual key's scope org wins. Otherwise use the org already stamped on the
+	// request (the JWT morgId), which is the same org usage publish bills against.
+	orgID := billingOrgID(ctx, vk)
+	accountIDs := r.store.BillingAccountIDs(orgID)
+
 	// 1. Billing service behind the model.
 	if model := strings.TrimSpace(request.Model); model != "" {
 		serviceID := strings.TrimSpace(r.store.ResolveConfigModelServiceID(request.Provider, model))
@@ -215,7 +220,7 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 				VirtualKey: vk,
 			}
 		}
-		if decision, err := r.store.CheckServiceBudgetUsage(ctx, serviceID, request, nil); err != nil || isBudgetViolation(decision) {
+		if decision, err := r.store.CheckServiceBudgetUsage(ctx, serviceID, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
 			return &EvaluationResult{
 				Decision:   decision,
 				Reason:     fmt.Sprintf("Service-level budget exceeded: %s", reasonFromErr(err, decision)),
@@ -226,7 +231,7 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 
 	// 2. Provider.
 	if providerID := strings.TrimSpace(r.store.ResolveConfigProviderID(request.Provider)); providerID != "" {
-		if decision, err := r.store.CheckProviderBudgetUsage(ctx, providerID, request, nil); err != nil || isBudgetViolation(decision) {
+		if decision, err := r.store.CheckProviderBudgetUsage(ctx, providerID, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
 			return &EvaluationResult{
 				Decision:   decision,
 				Reason:     fmt.Sprintf("Provider-level budget exceeded: %s", reasonFromErr(err, decision)),
@@ -241,7 +246,7 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 		virtualKeyUserID = strings.TrimSpace(*vk.UserID)
 	}
 	for _, userID := range uniqueNonEmptyStrings(virtualKeyUserID, request.UserID, request.BillingUserID) {
-		if decision, err := r.store.CheckUserBudgetUsage(ctx, userID, request, nil); err != nil || isBudgetViolation(decision) {
+		if decision, err := r.store.CheckUserBudgetUsage(ctx, userID, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
 			return &EvaluationResult{
 				Decision:   decision,
 				Reason:     fmt.Sprintf("User-level budget exceeded: %s", reasonFromErr(err, decision)),
@@ -252,17 +257,13 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 
 	// 4. Org-unit hierarchy (independent of user-scoped BudgetUsage).
 	orgUnitUserIDs := uniqueNonEmptyStrings(virtualKeyUserID, request.UserID, request.BillingUserID)
-	if decision, err := r.store.CheckOrgUnitHierarchyBudgetUsage(ctx, orgUnitUserIDs, request, nil); err != nil || isBudgetViolation(decision) {
+	if decision, err := r.store.CheckOrgUnitHierarchyBudgetUsage(ctx, orgUnitUserIDs, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
 		return &EvaluationResult{
 			Decision:   decision,
 			Reason:     fmt.Sprintf("Org-unit budget exceeded: %s", reasonFromErr(err, decision)),
 			VirtualKey: vk,
 		}
 	}
-
-	// The virtual key's scope org wins. Otherwise use the org already stamped on the
-	// request (the JWT morgId), which is the same org usage publish bills against.
-	orgID := billingOrgID(ctx, vk)
 
 	// 5. Account hierarchy of the key's organization.
 	if orgID != "" {

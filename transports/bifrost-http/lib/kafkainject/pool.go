@@ -96,6 +96,12 @@ func (p *Pool) GetOrCreateBillingAlert(tenantID string) (*ProducerEntry, error) 
 	return p.getOrCreatePrefixedTopic(tenantID, KafkaBillingAlertTopicPrefixEnv, DefaultBillingAlertTopicPrefix)
 }
 
+// GetOrCreateBalance returns the producer for mpilot.balance.update_{tenantId}, the topic the
+// MPilot balance engine applies to Postgres.
+func (p *Pool) GetOrCreateBalance(tenantID string) (*ProducerEntry, error) {
+	return p.getOrCreatePrefixedTopic(tenantID, KafkaBalanceTopicPrefixEnv, DefaultBalanceTopicPrefix)
+}
+
 // getOrCreatePrefixedTopic caches a producer for prefix + "_" + tenantID.
 // The derivation matches MPilot's per-tenant topic helpers.
 func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefixEnv, defaultPrefix string) (*ProducerEntry, error) {
