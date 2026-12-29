@@ -2367,13 +2367,19 @@ func (p *GovernancePlugin) publishInferenceUsage(comp *tenantGovernanceComponent
 	if orgUnitID != "" {
 		message["orgUnitId"] = orgUnitID
 	}
+	for _, candidate := range []string{vkUserID, snap.UserID, snap.BillingUserID} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			message["userId"] = trimmed
+			break
+		}
+	}
 	if trimmedVirtualKey := strings.TrimSpace(snap.VirtualKey); trimmedVirtualKey != "" {
 		message["virtualKeyId"] = trimmedVirtualKey
 	}
 
 	publishCtx, cancel := context.WithTimeout(context.Background(), inferenceUsagePublishTimeout)
 	defer cancel()
-	if err := p.usagePublisher.PublishUsage(publishCtx, snap.TenantID, externalTransactionID, message); err != nil {
+	if err := p.usagePublisher.PublishUsage(publishCtx, snap.TenantID, billingAccountRef, message); err != nil {
 		p.logger.Error("failed to publish InferenceUsage to kafka (request_id=%s): %v", snap.RequestID, err)
 		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypePublishFailed, err.Error(), externalTransactionID, message)
 	}
