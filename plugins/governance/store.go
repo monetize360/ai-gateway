@@ -249,6 +249,9 @@ type GovernanceStore interface {
 	CheckAccountBudgetUsage(ctx context.Context, accountID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckAccountHierarchyBudgetUsage(ctx context.Context, orgID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckPrepaidWallet(ctx context.Context, orgID string, serviceID string) (Decision, error)
+	// ResolvePrepaidWallet returns the leaf billing account of orgID and the wallet rating debits for
+	// serviceID. prepaid is false, with no ids, when the account is postpaid and rating debits no wallet.
+	ResolvePrepaidWallet(orgID string, serviceID string) (accountID, walletID string, prepaid bool, err error)
 	// CheckLeafAccountExternalID rejects when the org has no billing account, the leaf
 	// account cannot be loaded, or that account has no external_id. Multiple accounts
 	// return DecisionAccountAmbiguous.
@@ -2111,6 +2114,30 @@ func (gs *LocalGovernanceStore) CheckPrepaidWallet(ctx context.Context, orgID st
 	return DecisionAllow, nil
 }
 
+// ResolvePrepaidWallet resolves the account and wallet the same way rating does for a usage event.
+func (gs *LocalGovernanceStore) ResolvePrepaidWallet(orgID string, serviceID string) (string, string, bool, error) {
+	orgID = strings.TrimSpace(orgID)
+	accountIDs, unique := gs.accountHierarchyIDs(orgID)
+	if !unique {
+		return "", "", false, fmt.Errorf("multiple accounts for organization %s", orgID)
+	}
+	if len(accountIDs) == 0 {
+		return "", "", false, fmt.Errorf("no billing account for organization %s", orgID)
+	}
+	leafAccount := gs.loadAccount(accountIDs[0])
+	if leafAccount == nil {
+		return "", "", false, fmt.Errorf("billing account %s for organization %s could not be loaded", accountIDs[0], orgID)
+	}
+	if !leafAccount.IsPrepaid {
+		return "", "", false, nil
+	}
+	wallet := gs.pickWalletForAccount(leafAccount.ID, strings.TrimSpace(serviceID))
+	if wallet == nil {
+		return "", "", false, fmt.Errorf("account %s has no eligible wallet", leafAccount.ID)
+	}
+	return leafAccount.ID, wallet.ID, true, nil
+}
+
 func (gs *LocalGovernanceStore) pickWalletForAccount(accountID, serviceID string) *configstoreTables.TableWallet {
 	candidates := gs.walletsForAccount(accountID)
 	if len(candidates) == 0 {
@@ -2154,6 +2181,11 @@ func (gs *LocalGovernanceStore) reindexWalletsByAccount() {
 		index[accountID] = append(index[accountID], wallet)
 		return true
 	})
+	// Rating takes the first match in wallet id order, so an account with several matching wallets
+	// must be read in that order here too.
+	for _, accountWallets := range index {
+		sort.Slice(accountWallets, func(i, j int) bool { return accountWallets[i].ID < accountWallets[j].ID })
+	}
 	gs.walletsMu.Lock()
 	gs.walletsByAccountID = index
 	gs.walletsMu.Unlock()

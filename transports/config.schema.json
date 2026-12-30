@@ -1834,9 +1834,71 @@
                         "additionalProperties": false
                       }
                     },
+                    "allow_overage": {
+                      "type": "boolean",
+                      "default": true,
+                      "description": "Let rating debit usage that costs more than its hold. The wallet can then go below zero. When false, rating rejects such usage and the request is not debited."
+                    },
+                    "balance_redis": {
+                      "type": "object",
+                      "description": "Redis that holds MPilot's live wallet balances (app.rating.redis-counter.*). When set, holds are reserved and released there directly; the wallet-hold API serves only calls that cannot run in Redis.",
+                      "properties": {
+                        "address": {
+                          "description": "host:port, or a comma separated seed node list when cluster is true (plain string or env var reference).",
+                          "oneOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "$ref": "#/$defs/env_var" }
+                          ]
+                        },
+                        "username": {
+                          "oneOf": [
+                            { "type": "string" },
+                            { "$ref": "#/$defs/env_var" }
+                          ]
+                        },
+                        "password": {
+                          "oneOf": [
+                            { "type": "string" },
+                            { "$ref": "#/$defs/env_var" }
+                          ]
+                        },
+                        "database": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "default": 0,
+                          "description": "Redis database number. Ignored when cluster is true."
+                        },
+                        "tls": { "type": "boolean", "default": false },
+                        "cluster": {
+                          "type": "boolean",
+                          "default": false,
+                          "description": "Connect with a Redis Cluster client."
+                        },
+                        "key_prefix": {
+                          "type": "string",
+                          "default": "mpilot:rcounter",
+                          "description": "Must equal MPilot's app.rating.redis-counter.key-prefix."
+                        },
+                        "bucket_count": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 256,
+                          "default": 48,
+                          "description": "Must equal MPilot's app.rating.redis-counter.bucket-count (1 for unbucketed). 0 uses the default."
+                        },
+                        "publish_timeout_ms": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "default": 2000,
+                          "description": "Bounds the Kafka send of a balance update. 0 uses the default."
+                        }
+                      },
+                      "required": ["address"],
+                      "additionalProperties": false
+                    },
                     "tenant_funding": {
                       "type": "object",
-                      "description": "Tenant ID to the prepaid wallet rating will charge. Required for every tenant using the plugin.",
+                      "description": "Tenant ID to the prepaid wallet rating will charge. Used only when the governance plugin is not loaded; otherwise the account and wallet are resolved per request, as rating does.",
                       "additionalProperties": {
                         "type": "object",
                         "properties": {

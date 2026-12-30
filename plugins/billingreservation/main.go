@@ -67,16 +67,26 @@ type Config struct {
 	DefaultInputTokens     int                      `json:"default_input_tokens"`
 	DefaultMaxOutputTokens int                      `json:"default_max_output_tokens"`
 	ModelEstimates         map[string]ModelEstimate `json:"model_estimates"`
-	TenantFunding          map[string]TenantFunding `json:"tenant_funding"`
-	Authorization          *schemas.EnvVar          `json:"authorization,omitempty"`
-	AdditionalHeaders      map[string]string        `json:"additional_headers,omitempty"`
+	// TenantFunding is used only when no FundingResolver is wired (the governance plugin is not loaded).
+	TenantFunding map[string]TenantFunding `json:"tenant_funding"`
+	// AllowOverage lets rating debit usage that costs more than the hold, which can take the wallet below
+	// zero. Defaults to true: when false, rating rejects such usage and the request is not debited.
+	AllowOverage      *bool             `json:"allow_overage,omitempty"`
+	Authorization     *schemas.EnvVar   `json:"authorization,omitempty"`
+	AdditionalHeaders map[string]string `json:"additional_headers,omitempty"`
 	// BalanceRedis, when set, reserves and releases holds directly in the Redis that holds MPilot's
 	// live wallet balances. base_url stays required: the wallet-hold API serves every call that
 	// cannot run in Redis (an unseeded tenant, or a hold that still lives in Postgres).
 	BalanceRedis *BalanceRedisConfig `json:"balance_redis,omitempty"`
 }
 
-// TenantFunding maps a tenant to the prepaid wallet rating will charge.
+// FundingResolver finds the account and wallet rating will debit for a request.
+type FundingResolver interface {
+	// ResolvePrepaidFunding returns prepaid = false when the billing account is postpaid.
+	ResolvePrepaidFunding(ctx context.Context, orgID, provider, model string) (accountID, walletID string, prepaid bool, err error)
+}
+
+// TenantFunding is the prepaid wallet rating will charge.
 // wallet_id must be that wallet: the service wallet when one exists, otherwise
 // the account wallet with no service. A different wallet is ignored at capture
 // and the usage is direct-debited.
@@ -107,6 +117,7 @@ type estimate struct {
 
 type reservation struct {
 	ID        string
+	WalletID  string
 	TenantID  string
 	RequestID string
 	Amount    string
@@ -140,6 +151,7 @@ type Plugin struct {
 	redisHolds       *redisHoldStore
 	publisherMu      sync.RWMutex
 	balancePublisher BalanceEventPublisher
+	fundingResolver  FundingResolver
 }
 
 func Init(config *Config, catalog *modelcatalog.ModelCatalog, logger schemas.Logger) (*Plugin, error) {
@@ -240,6 +252,13 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	if requestID == "" || tenantID == "" {
 		return p.rejectOrSkip(req, "request_id and tenant_id are required for balance reservation")
 	}
+	funding, prepaid, err := p.funding(ctx, tenantID, string(provider), model)
+	if err != nil {
+		return p.rejectOrSkip(req, err.Error())
+	}
+	if !prepaid {
+		return req, nil, nil // rating debits no wallet for a postpaid account.
+	}
 	estimated, err := p.estimate(req, provider, model)
 	if err != nil {
 		return p.rejectOrSkip(req, err.Error())
@@ -248,20 +267,17 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	amount := estimated.amount()
 	if existing, _ := ctx.Value(reservationContextKey).(*reservation); existing != nil && !existing.Released {
 		// Fallbacks re-run PreLLMHook on the same context and request ID. Reuse the hold
-		// when the new estimate fits. A costlier model releases that hold and reserves the
-		// full new amount: wallet holds have no increase operation, and a RELEASED row does
-		// not block a new hold for the same request ID.
+		// when the new estimate fits and rating would debit the same wallet. A costlier model, or
+		// one billed to another wallet, releases that hold and reserves the full new amount:
+		// wallet holds have no increase operation, and a RELEASED row does not block a new hold
+		// for the same request ID.
 		fits, cmpErr := amountLessOrEqual(amount, existing.Amount)
 		if cmpErr != nil {
 			return p.rejectOrSkip(req, cmpErr.Error())
 		}
-		if fits {
+		if fits && existing.WalletID == funding.WalletID {
 			existing.Resource = resource
 			return req, nil, nil
-		}
-		funding, ok := p.funding(tenantID)
-		if !ok {
-			return p.rejectOrSkip(req, "tenant funding configuration is unavailable for balance reservation")
 		}
 		status, replaceErr := p.replaceHold(ctx, existing, funding, tenantID, requestID, amount, resource)
 		if replaceErr != nil {
@@ -274,10 +290,6 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 			return req, nil, nil
 		}
 		return req, nil, nil
-	}
-	funding, ok := p.funding(tenantID)
-	if !ok {
-		return p.rejectOrSkip(req, "tenant funding configuration is unavailable for balance reservation")
 	}
 	// One reserve creates an ACTIVE hold. Rating captures it when InferenceUsage
 	// carries this same request ID. There is no follow-up start or settle call.
@@ -293,7 +305,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	// without changing Bifrost's request ID. Governance continues to publish that
 	// unchanged ID in InferenceUsage, which MPilot Rating uses for capture.
 	ctx.SetValue(reservationContextKey, &reservation{
-		ID: holdID, TenantID: tenantID, RequestID: requestID, Amount: amount, Resource: resource,
+		ID: holdID, WalletID: funding.WalletID, TenantID: tenantID, RequestID: requestID, Amount: amount, Resource: resource,
 	})
 	return req, nil, nil
 }
@@ -341,12 +353,35 @@ func (p *Plugin) Cleanup() error {
 	return nil
 }
 
-func (p *Plugin) funding(tenantID string) (TenantFunding, bool) {
-	funding, ok := p.config.TenantFunding[tenantID]
-	if !ok || strings.TrimSpace(funding.AccountID) == "" || strings.TrimSpace(funding.WalletID) == "" {
-		return TenantFunding{}, false
+// SetFundingResolver wires the lookup of the wallet rating will debit. It replaces tenant_funding.
+func (p *Plugin) SetFundingResolver(resolver FundingResolver) {
+	p.publisherMu.Lock()
+	defer p.publisherMu.Unlock()
+	p.fundingResolver = resolver
+}
+
+// funding returns the account and wallet to hold funds on, or prepaid = false when there is none to hold.
+func (p *Plugin) funding(ctx context.Context, tenantID, provider, model string) (funding TenantFunding, prepaid bool, err error) {
+	p.publisherMu.RLock()
+	resolver := p.fundingResolver
+	p.publisherMu.RUnlock()
+	if resolver == nil {
+		funding = p.config.TenantFunding[tenantID]
+		if strings.TrimSpace(funding.AccountID) == "" || strings.TrimSpace(funding.WalletID) == "" {
+			return TenantFunding{}, false, fmt.Errorf("tenant funding configuration is unavailable for balance reservation")
+		}
+		return funding, true, nil
 	}
-	return funding, true
+	// The organization the usage event is published with, so rating resolves the same account.
+	orgID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyGovernanceOrgID)
+	if strings.TrimSpace(orgID) == "" {
+		return TenantFunding{}, false, fmt.Errorf("organization is required to find the prepaid wallet")
+	}
+	accountID, walletID, prepaid, err := resolver.ResolvePrepaidFunding(ctx, orgID, provider, model)
+	if err != nil {
+		return TenantFunding{}, false, fmt.Errorf("prepaid wallet could not be resolved: %w", err)
+	}
+	return TenantFunding{AccountID: accountID, WalletID: walletID}, prepaid, nil
 }
 
 func (p *Plugin) reservePayload(funding TenantFunding, requestID, amount string) reserveRequest {
@@ -356,7 +391,7 @@ func (p *Plugin) reservePayload(funding TenantFunding, requestID, amount string)
 		RequestID:    requestID,
 		Amount:       amount,
 		TTLSeconds:   p.config.HoldTTLSeconds,
-		AllowOverage: false,
+		AllowOverage: p.config.AllowOverage == nil || *p.config.AllowOverage,
 	}
 }
 
@@ -950,7 +985,7 @@ func (p *Plugin) replaceHold(ctx *schemas.BifrostContext, existing *reservation,
 		return status, err
 	}
 	ctx.SetValue(reservationContextKey, &reservation{
-		ID: holdID, TenantID: tenantID, RequestID: requestID, Amount: amount, Resource: resource,
+		ID: holdID, WalletID: funding.WalletID, TenantID: tenantID, RequestID: requestID, Amount: amount, Resource: resource,
 	})
 	return status, nil
 }

@@ -1128,8 +1128,30 @@ func (s *BifrostHTTPServer) wireKafkaPublishers(plugin schemas.BasePlugin) {
 	}
 }
 
+// prepaidFundingResolver finds the wallet of a request with the governance plugin that is loaded at the
+// time of the request, so reloading governance needs no new wiring. It is nil without that plugin.
+func (s *BifrostHTTPServer) prepaidFundingResolver() billingreservation.FundingResolver {
+	if _, err := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName); err != nil {
+		return nil
+	}
+	return governanceFundingResolver{config: s.Config}
+}
+
+type governanceFundingResolver struct{ config *lib.Config }
+
+func (r governanceFundingResolver) ResolvePrepaidFunding(ctx context.Context, orgID, provider, model string) (string, string, bool, error) {
+	govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName)
+	if err != nil {
+		return "", "", false, err
+	}
+	return govPlugin.ResolvePrepaidFunding(ctx, orgID, provider, model)
+}
+
 // SyncLoadedPlugin syncs a loaded plugin to the Bifrost client and updates the plugin status
 func (s *BifrostHTTPServer) SyncLoadedPlugin(ctx context.Context, name string, plugin schemas.BasePlugin, placement *schemas.PluginPlacement, order *int) error {
+	if reservationPlugin, ok := plugin.(*billingreservation.Plugin); ok {
+		reservationPlugin.SetFundingResolver(s.prepaidFundingResolver())
+	}
 	// Startup wires the publishers only once, so a new instance needs them before it takes requests.
 	s.wireKafkaPublishers(plugin)
 	// 2. Register (replaces old version atomically)
@@ -1737,6 +1759,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 			s.wireKafkaPublishers(govPlugin)
 		}
 		if reservationPlugin, reservationErr := lib.FindPluginAs[*billingreservation.Plugin](s.Config, billingreservation.PluginName); reservationErr == nil {
+			reservationPlugin.SetFundingResolver(s.prepaidFundingResolver())
 			s.wireKafkaPublishers(reservationPlugin)
 		}
 		if len(s.Config.TenantStore.AdminJWTKey) > 0 {

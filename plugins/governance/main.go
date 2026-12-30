@@ -561,6 +561,17 @@ func (p *GovernancePlugin) getStoreAndResolverForContext(ctx context.Context) (G
 	return comp.store, comp.resolver
 }
 
+// ResolvePrepaidFunding returns the account and wallet rating debits when orgID uses provider/model.
+// prepaid is false when the billing account is postpaid, so there is no wallet to hold funds on.
+func (p *GovernancePlugin) ResolvePrepaidFunding(ctx context.Context, orgID, provider, model string) (accountID, walletID string, prepaid bool, err error) {
+	comp := p.getComponentsForContext(ctx)
+	if comp == nil || comp.store == nil {
+		return "", "", false, fmt.Errorf("governance data is not loaded for this tenant")
+	}
+	serviceID := comp.store.ResolveConfigModelServiceID(schemas.ModelProvider(provider), model)
+	return comp.store.ResolvePrepaidWallet(orgID, serviceID)
+}
+
 // SetUsageEventPublisher injects the Kafka InferenceUsage publisher (HTTP transport).
 // Nil disables publish; failures are logged only and never fail the LLM path.
 func (p *GovernancePlugin) SetUsageEventPublisher(publisher UsageEventPublisher) {

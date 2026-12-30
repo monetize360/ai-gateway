@@ -40,11 +40,21 @@ from Postgres at all and does not persist budget period resets; MPilot rating ow
 
 The `billing-reservation` plugin reserves and releases wallet holds directly in that Redis when
 `balance_redis` is configured (`address`, `username`, `password`, `database`, `tls`, `key_prefix`,
-`bucket_count`, `cluster`, `publish_timeout_ms`). It publishes the matching balance update to `mpilot.balance.update_<tenant>`
-(`KAFKA_BALANCE_TOPIC_PREFIX`) so Postgres follows, and falls back to the wallet-hold API for
+`bucket_count`, `cluster`, `publish_timeout_ms`). It publishes the matching balance update to `m360.balance.update_<tenant>`
+(`KAFKA_BALANCE_UPDATE_TOPIC_PREFIX`, the same variable MPilot reads; the older `KAFKA_BALANCE_TOPIC_PREFIX`
+still works when it is unset) so Postgres follows, and falls back to the wallet-hold API for
 tenants that are not seeded for the configured `bucket_count`. MPilot writes the bucket count as the
 value of `{<tenant_id>}:seeded` and of every `{<tenant_id>:<b>}:seeded`; the reserve and release script
-checks the marker of the bucket it writes.
+checks the marker of the bucket it writes. While MPilot moves a wallet to another bucket the script answers
+`WALLET_MOVING`, and the plugin retries until its `timeout_ms`.
+
+Each hold goes on the wallet rating will debit: governance resolves the leaf billing account of the request's
+organization and that account's wallet for the model's service, or its wallet without a service. Requests of a
+postpaid account take no hold. `tenant_funding` is used only when the governance plugin is not loaded.
+
+Usage that costs more than its hold is debited in full, so a wallet can go below zero (the estimate uses
+catalog prices, not the customer's rate card). `allow_overage: false` makes rating reject such usage instead;
+the request is then not debited.
 
 Configuration lives at `tenant_store.governance_cache`:
 

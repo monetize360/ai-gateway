@@ -19,8 +19,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// walletOpsScript is MPilot's wallet-ops.lua, the one Lua contract every writer of the live
-// balances runs. RESERVE and RELEASE here behave exactly as they do in MPilot's WalletHoldService.
+// walletOpsScript is a byte-for-byte copy of MPilot's
+// backend/base/src/main/resources/lua/balance/wallet-ops.lua, the one Lua contract every writer of the
+// live balances runs (TestWalletOpsScriptMatchesMPilot compares them when both repositories are checked out).
 //
 //go:embed wallet-ops.lua
 var walletOpsScript string
@@ -38,6 +39,8 @@ const (
 	redisReleaseAttempts           = 2
 	giveUpAttempts                 = 4
 	sharedHoldAttempts             = 3
+	// walletMovePoll is how often a call retries while MPilot copies the wallet to another bucket.
+	walletMovePoll = 20 * time.Millisecond
 
 	maxBalanceBucketCount = 256
 	holdBucketTagMask     = 0x4d36
@@ -207,6 +210,74 @@ func (s *redisHoldStore) run(ctx context.Context, prefix, operation string, argu
 	return decodeWalletOpResult(raw)
 }
 
+// runOnWallet is run for a wallet that may be moving to another bucket. The script changes nothing
+// then, so the prefix is resolved again and the operation retried until ctx ends. retryElsewhere looks
+// at any other failure and says whether the wallet or hold has only just left (or not yet reached) prefix.
+func (s *redisHoldStore) runOnWallet(
+	ctx context.Context, resolvePrefix func() (string, error), operation string, arguments map[string]any,
+	retryElsewhere func(prefix, failure string) (bool, error),
+) (*walletOpResult, error) {
+	for {
+		prefix, err := resolvePrefix()
+		if err != nil {
+			return nil, err
+		}
+		result, err := s.run(ctx, prefix, operation, arguments)
+		if err != nil || result.Err == "" {
+			return result, err
+		}
+		if result.Err != walletMoving {
+			retry, err := retryElsewhere(prefix, result.Err)
+			if err != nil || !retry {
+				return result, err
+			}
+		}
+		if err := waitForWalletMove(ctx); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// walletMoving is the script's answer while the wallet is being copied to another bucket.
+const walletMoving = "WALLET_MOVING"
+
+func waitForWalletMove(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return &holdError{status: http.StatusServiceUnavailable, message: "the wallet is moving to another Redis bucket"}
+	case <-time.After(walletMovePoll):
+		return nil
+	}
+}
+
+// walletArriving reports whether a wallet missing from bucket is still on its way there, or arrived
+// after the script ran. MPilot's RedisWalletOperations.destinationMoveState makes the same check.
+func (s *redisHoldStore) walletArriving(ctx context.Context, tenantID string, funding TenantFunding, bucket int) (bool, error) {
+	if s.bucketCount <= 1 {
+		return false, nil
+	}
+	directoryBucket, err := s.client.HGet(ctx, s.bucketPrefix(tenantID, -1)+"wb", funding.WalletID).Result()
+	if errors.Is(err, redis.Nil) {
+		return false, nil
+	}
+	if err != nil {
+		return false, balanceStoreError(err)
+	}
+	if directoryBucket != strconv.Itoa(bucket) {
+		moving, err := s.client.Exists(ctx,
+			s.keyPrefix+":{"+tenantID+":"+directoryBucket+"}:wm:"+funding.WalletID).Result()
+		if err != nil {
+			return false, balanceStoreError(err)
+		}
+		return moving > 0, nil
+	}
+	fields, err := s.client.HMGet(ctx, s.bucketPrefix(tenantID, bucket)+"w:"+funding.WalletID, "bal", "acct", "elig").Result()
+	if err != nil {
+		return false, balanceStoreError(err)
+	}
+	return fields[0] != nil && fields[1] == funding.AccountID && fields[2] == "1", nil
+}
+
 func (s *redisHoldStore) scriptArguments(prefix, operation string, arguments map[string]any) ([]any, error) {
 	argumentsJSON, err := json.Marshal(arguments)
 	if err != nil {
@@ -256,19 +327,28 @@ func (s *redisHoldStore) resolveHoldPrefix(ctx context.Context, tenantID, holdID
 
 // reserve creates an ACTIVE hold, or returns the identical one that already exists for the request.
 func (s *redisHoldStore) reserve(
-	ctx context.Context, tenantID string, funding TenantFunding, requestID string, amountMicro int64, ttl time.Duration,
+	ctx context.Context, tenantID string, funding TenantFunding, requestID string, amountMicro int64, allowOverage bool, ttl time.Duration,
 ) (hold *walletOpHold, replay bool, err error) {
 	bucket := accountBucket(funding.AccountID, s.bucketCount)
 	prefix := s.bucketPrefix(tenantID, bucket)
 	newID := newHoldID(bucket)
-	result, err := s.run(ctx, prefix, "RESERVE", map[string]any{
+	overage := 0
+	if allowOverage {
+		overage = 1
+	}
+	result, err := s.runOnWallet(ctx, func() (string, error) { return prefix, nil }, "RESERVE", map[string]any{
 		"w":   funding.WalletID,
 		"a":   funding.AccountID,
 		"r":   requestID,
 		"m":   fmt.Sprintf("%d", amountMicro),
-		"ov":  0,
+		"ov":  overage,
 		"exp": time.Now().Add(ttl).UnixMilli(),
 		"id":  newID,
+	}, func(_, failure string) (bool, error) {
+		if failure != "WALLET_NOT_FOUND" {
+			return false, nil
+		}
+		return s.walletArriving(ctx, tenantID, funding, bucket)
 	})
 	if err != nil {
 		return nil, false, err
@@ -313,12 +393,12 @@ func holdUsersKey(prefix, holdID string) string { return prefix + "hu:" + holdID
 // again, because its last user may have released it just before the token was written. When an error is
 // returned together with a use, the token may be written and the caller must give that use up.
 func (s *redisHoldStore) reserveOrShare(
-	ctx context.Context, tenantID string, funding TenantFunding, requestID string, amountMicro int64, ttl time.Duration,
+	ctx context.Context, tenantID string, funding TenantFunding, requestID string, amountMicro int64, allowOverage bool, ttl time.Duration,
 ) (*holdUse, error) {
 	prefix := s.bucketPrefix(tenantID, accountBucket(funding.AccountID, s.bucketCount))
 	var joined *holdUse
 	for attempt := 0; attempt < sharedHoldAttempts; attempt++ {
-		hold, replay, err := s.reserve(ctx, tenantID, funding, requestID, amountMicro, ttl)
+		hold, replay, err := s.reserve(ctx, tenantID, funding, requestID, amountMicro, allowOverage, ttl)
 		if err != nil {
 			return joined, err
 		}
@@ -406,10 +486,26 @@ func (s *redisHoldStore) giveUp(ctx context.Context, tenantID, accountID string,
 		if err != nil {
 			return err
 		}
-		if result.Err != "" && result.Err != "HOLD_NOT_FOUND" {
+		switch result.Err {
+		case "":
+			return nil
+		case walletMoving:
+			if err := waitForWalletMove(ctx); err != nil {
+				return err
+			}
+		case "HOLD_NOT_FOUND":
+			// The hold may have moved to another bucket together with its wallet.
+			movedPrefix, found, err := s.resolveHoldPrefix(ctx, tenantID, holdID)
+			if err != nil || !found || movedPrefix == prefix {
+				return err
+			}
+			if _, err := s.release(ctx, tenantID, holdID); err != nil && !errors.Is(err, errHoldNotInRedis) {
+				return err
+			}
+			return nil
+		default:
 			return fmt.Errorf("wallet hold release failed: %s", result.Err)
 		}
-		return nil
 	}
 }
 
@@ -453,14 +549,21 @@ func (s *redisHoldStore) find(ctx context.Context, tenantID, holdID string) (*wa
 // release frees the reservation of an ACTIVE hold. It returns a nil hold when the hold was no
 // longer ACTIVE (already released, expired or captured), so nothing changed.
 func (s *redisHoldStore) release(ctx context.Context, tenantID, holdID string) (*walletOpHold, error) {
-	prefix, found, err := s.resolveHoldPrefix(ctx, tenantID, holdID)
-	if err != nil {
-		return nil, err
+	resolvePrefix := func() (string, error) {
+		prefix, found, err := s.resolveHoldPrefix(ctx, tenantID, holdID)
+		if err == nil && !found {
+			err = errRedisBalancesUnavailable
+		}
+		return prefix, err
 	}
-	if !found {
-		return nil, errRedisBalancesUnavailable
-	}
-	result, err := s.run(ctx, prefix, "RELEASE", map[string]any{"id": holdID, "why": "RELEASE"})
+	result, err := s.runOnWallet(ctx, resolvePrefix, "RELEASE", map[string]any{"id": holdID, "why": "RELEASE"},
+		func(prefix, failure string) (bool, error) {
+			if failure != "HOLD_NOT_FOUND" {
+				return false, nil
+			}
+			currentPrefix, err := resolvePrefix()
+			return currentPrefix != prefix, err
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +690,7 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 	redisCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(p.config.TimeoutMS)*time.Millisecond)
 	use, err := p.redisHolds.reserveOrShare(redisCtx, tenantID,
 		TenantFunding{AccountID: payload.AccountID, WalletID: payload.WalletID},
-		payload.RequestID, amountMicro, time.Duration(payload.TTLSeconds)*time.Second)
+		payload.RequestID, amountMicro, payload.AllowOverage, time.Duration(payload.TTLSeconds)*time.Second)
 	cancel()
 	if err != nil {
 		if use != nil {
@@ -606,7 +709,8 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 		ReservedDeltaMicro: amountMicro,
 		HoldChanges: []holdChange{{
 			Operation: "CREATE", HoldID: hold.ID, AccountID: payload.AccountID,
-			RequestID: payload.RequestID, AmountMicro: amountMicro, ExpiresAtMillis: &expiresAtMillis,
+			RequestID: payload.RequestID, AmountMicro: amountMicro, AllowOverage: payload.AllowOverage,
+			ExpiresAtMillis: &expiresAtMillis,
 		}},
 	}
 	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {
@@ -648,7 +752,8 @@ func (p *Plugin) republishHold(
 		OccurredAtMillis: time.Now().UnixMilli(), WalletID: payload.WalletID,
 		HoldChanges: []holdChange{{
 			Operation: "CREATE", HoldID: hold.ID, AccountID: payload.AccountID,
-			RequestID: payload.RequestID, AmountMicro: amountMicro, ExpiresAtMillis: &expiresAtMillis,
+			RequestID: payload.RequestID, AmountMicro: amountMicro, AllowOverage: payload.AllowOverage,
+			ExpiresAtMillis: &expiresAtMillis,
 		}},
 	}
 	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {

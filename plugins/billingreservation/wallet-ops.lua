@@ -1,5 +1,6 @@
--- Copy of mpilotv2/backend/base/src/main/resources/lua/balance/wallet-ops.lua. Keep the two in sync:
--- the gateway and MPilot must run the same RESERVE / RELEASE contract against the live balance keys.
+-- The ai-gateway repository embeds a byte-for-byte copy (plugins/billingreservation/wallet-ops.lua) and runs
+-- RESERVE and RELEASE from it. Copy every change of this file there.
+--
 -- Single-wallet operations on the live balances of one tenant (see apply-rating-batch.lua for the
 -- key layout). Used by every writer other than rating: top-ups, drawdowns and adjustments (ADJUST),
 -- and the wallet hold lifecycle (RESERVE, RELEASE, EXTEND, EXPIRE_DUE). Amounts are micro-units as
@@ -9,10 +10,11 @@
 -- 5 id grace seconds: how long the hid: index of a hold outlives the hold's expiry,
 -- 6 expected seeded layout value ('1' when unbucketed, '<bucketCount>' when bucketed).
 -- Returns JSON. Failures are {err = CODE}: NOT_SEEDED, WALLET_NOT_FOUND, INSUFFICIENT,
--- HOLD_NOT_FOUND, HOLD_CONFLICT, HOLD_NOT_ACTIVE.
+-- HOLD_NOT_FOUND, HOLD_CONFLICT, HOLD_NOT_ACTIVE, WALLET_MOVING (the wallet is being copied to another bucket, see
+-- begin-wallet-move.lua: resolve its bucket again and retry).
 --
--- ADJUST      {w, d, g}                add signed d to the balance; g = 1 refuses to take the balance below zero,
---                                      g = 2 refuses to take the available balance (balance less reserved) below zero
+-- ADJUST      {w, d, g}                add signed d to the balance, which may go negative; g = 1 refuses to take it
+--                                      below zero (used when unused credit expires, never for a usage debit)
 --             -> {o, c, av, s}         opening, closing, available, wallet sequence
 -- RESERVE     {w, a, r, m, ov, exp, id}  hold m on wallet w for account a and request r
 --             -> {h = hold, rp = 1 when an identical ACTIVE hold already existed}
@@ -43,6 +45,10 @@ local function fmt(n)
 end
 
 local function walletKey(id) return prefix .. 'w:' .. id end
+
+local function isMoving(id)
+  return redis.call('EXISTS', walletKey(id)) == 0 and redis.call('EXISTS', prefix .. 'wm:' .. id) == 1
+end
 
 local function holdKey(walletId, requestId) return prefix .. 'h:' .. walletId .. ':' .. requestId end
 
@@ -89,13 +95,14 @@ local function dropHold(key, hold, ref)
 end
 
 if op == 'ADJUST' then
+  if isMoving(args.w) then return cjson.encode({ err = 'WALLET_MOVING', w = args.w }) end
   local v = redis.call('HMGET', walletKey(args.w), 'bal', 'res', 'sq')
   if not v[1] then return cjson.encode({ err = 'WALLET_NOT_FOUND' }) end
   local opening = num(v[1])
   local reserved = num(v[2])
   local delta = tonumber(args.d)
   local closing = opening + delta
-  if delta < 0 and ((args.g == 1 and closing < 0) or (args.g == 2 and closing - reserved < 0)) then
+  if delta < 0 and args.g == 1 and closing < 0 then
     return cjson.encode({ err = 'INSUFFICIENT' })
   end
   setBalances(args.w, closing, reserved)
@@ -104,6 +111,7 @@ if op == 'ADJUST' then
   return cjson.encode({ o = fmt(opening), c = fmt(closing), av = fmt(closing - reserved), s = fmt(sequence) })
 
 elseif op == 'RESERVE' then
+  if isMoving(args.w) then return cjson.encode({ err = 'WALLET_MOVING', w = args.w }) end
   local key = holdKey(args.w, args.r)
   local existing = holdObject(key)
   local amount = tonumber(args.m)
@@ -138,6 +146,7 @@ elseif op == 'RELEASE' then
   local hold = key and holdObject(key) or nil
   if not hold then return cjson.encode({ err = 'HOLD_NOT_FOUND' }) end
   if hold.st ~= 'ACTIVE' then return cjson.encode({ h = hold, noop = 1 }) end
+  if isMoving(hold.w) then return cjson.encode({ err = 'WALLET_MOVING', w = hold.w }) end
   dropHold(key, hold, ref)
   hold.st = (args.why == 'EXPIRE') and 'EXPIRED' or 'RELEASED'
   return cjson.encode({ h = hold })
@@ -149,6 +158,7 @@ elseif op == 'EXTEND' then
   if hold.st ~= 'ACTIVE' or tonumber(hold.exp) <= now then
     return cjson.encode({ err = 'HOLD_NOT_ACTIVE' })
   end
+  if isMoving(hold.w) then return cjson.encode({ err = 'WALLET_MOVING', w = hold.w }) end
   local expiry = math.max(tonumber(hold.exp), tonumber(args.exp))
   redis.call('HSET', key, 'exp', fmt(expiry))
   redis.call('ZADD', prefix .. 'hx', expiry, ref)
@@ -157,19 +167,42 @@ elseif op == 'EXTEND' then
   return cjson.encode({ h = hold })
 
 elseif op == 'EXPIRE_DUE' then
-  local due = redis.call('ZRANGEBYSCORE', prefix .. 'hx', '-inf', now, 'LIMIT', 0, tonumber(args.limit))
+  local limit = tonumber(args.limit)
   local expired = {}
-  for _, ref in ipairs(due) do
-    local separator = string.find(ref, ':', 1, true)
-    local key = holdKey(string.sub(ref, 1, separator - 1), string.sub(ref, separator + 1))
-    local hold = holdObject(key)
-    if hold and hold.st == 'ACTIVE' then
-      dropHold(key, hold, ref)
-      hold.st = 'EXPIRED'
-      expired[#expired + 1] = hold
-    else
-      redis.call('ZREM', prefix .. 'hx', ref)
+  if limit <= 0 then
+    return cjson.encode({ holds = expired })
+  end
+  local offset = 0
+  local batchSize = math.max(limit, 100)
+  local movingWallets = {}
+  while #expired < limit do
+    local due = redis.call('ZRANGEBYSCORE', prefix .. 'hx', '-inf', now, 'LIMIT', offset, batchSize)
+    if #due == 0 then break end
+    for _, ref in ipairs(due) do
+      if #expired >= limit then break end
+      local separator = string.find(ref, ':', 1, true)
+      local walletId = string.sub(ref, 1, separator - 1)
+      local moving = movingWallets[walletId]
+      if moving == nil then
+        moving = isMoving(walletId)
+        movingWallets[walletId] = moving
+      end
+      if moving then
+        -- Leave in hx for the bucket the wallet moves to, and step past it so other wallets still expire.
+        offset = offset + 1
+      else
+        local key = holdKey(walletId, string.sub(ref, separator + 1))
+        local hold = holdObject(key)
+        if hold and hold.st == 'ACTIVE' then
+          dropHold(key, hold, ref)
+          hold.st = 'EXPIRED'
+          expired[#expired + 1] = hold
+        else
+          redis.call('ZREM', prefix .. 'hx', ref)
+        end
+      end
     end
+    if #due < batchSize then break end
   end
   return cjson.encode({ holds = expired })
 end

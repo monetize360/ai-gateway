@@ -88,23 +88,34 @@ func (p *Pool) GetOrCreate(ctx context.Context, tenantID, connectionID, dataSour
 // GetOrCreateStandard returns the environment-configured InferenceUsage producer for a tenant.
 // This path intentionally does not read integration connections or datasources.
 func (p *Pool) GetOrCreateStandard(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID, KafkaUsageTopicPrefixEnv, DefaultUsageTopicPrefix)
+	return p.getOrCreatePrefixedTopic(tenantID, topicPrefix(DefaultUsageTopicPrefix, KafkaUsageTopicPrefixEnv))
 }
 
 // GetOrCreateBillingAlert returns the producer for billing-alert_{tenantId}.
 func (p *Pool) GetOrCreateBillingAlert(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID, KafkaBillingAlertTopicPrefixEnv, DefaultBillingAlertTopicPrefix)
+	return p.getOrCreatePrefixedTopic(tenantID, topicPrefix(DefaultBillingAlertTopicPrefix, KafkaBillingAlertTopicPrefixEnv))
 }
 
-// GetOrCreateBalance returns the producer for mpilot.balance.update_{tenantId}, the topic the
+// GetOrCreateBalance returns the producer for m360.balance.update_{tenantId}, the topic the
 // MPilot balance engine applies to Postgres.
 func (p *Pool) GetOrCreateBalance(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID, KafkaBalanceTopicPrefixEnv, DefaultBalanceTopicPrefix)
+	return p.getOrCreatePrefixedTopic(tenantID,
+		topicPrefix(DefaultBalanceTopicPrefix, KafkaBalanceTopicPrefixEnv, legacyKafkaBalanceTopicPrefixEnv))
+}
+
+// topicPrefix returns the first of envNames that is set, or defaultPrefix.
+func topicPrefix(defaultPrefix string, envNames ...string) string {
+	for _, envName := range envNames {
+		if prefix := strings.TrimSpace(os.Getenv(envName)); prefix != "" {
+			return prefix
+		}
+	}
+	return defaultPrefix
 }
 
 // getOrCreatePrefixedTopic caches a producer for prefix + "_" + tenantID.
 // The derivation matches MPilot's per-tenant topic helpers.
-func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefixEnv, defaultPrefix string) (*ProducerEntry, error) {
+func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefix string) (*ProducerEntry, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
 		return nil, fmt.Errorf("tenantID is required")
@@ -114,12 +125,8 @@ func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefixEnv, defaultPrefix strin
 	if err != nil {
 		return nil, err
 	}
-	topicPrefix := strings.TrimSpace(os.Getenv(prefixEnv))
-	if topicPrefix == "" {
-		topicPrefix = defaultPrefix
-	}
 	// prefix + "_" + tenantId, matching MPilot UsageKafkaTopics and BillingAlertKafkaTopics.
-	topic := topicPrefix + "_" + tenantID
+	topic := prefix + "_" + tenantID
 	key := standardPoolKey(tenantID, bootstrapServers, topic)
 
 	p.mu.RLock()
