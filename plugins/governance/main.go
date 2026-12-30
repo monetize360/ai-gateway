@@ -83,6 +83,8 @@ type inferenceUsageSnapshot struct {
 	ReasoningTokens     int
 	DurationMs          int64
 	APILatencyMs        int64
+	// BalanceUnchecked says why the request passed without a budget and wallet check; empty when it was checked.
+	BalanceUnchecked string
 }
 
 // semanticNoSuitableModelHTTPResponse short-circuits Auto semantic failures so the
@@ -2210,6 +2212,7 @@ func snapshotInferenceUsage(ctx context.Context, result *schemas.BifrostResponse
 		ReasoningTokens:     reasoningTokens,
 		DurationMs:          durationMs,
 		APILatencyMs:        responseLatencyMs(result),
+		BalanceUnchecked:    balanceUncheckedReason(ctx),
 	}
 }
 
@@ -2392,7 +2395,10 @@ func (p *GovernancePlugin) publishInferenceUsage(comp *tenantGovernanceComponent
 	defer cancel()
 	if err := p.usagePublisher.PublishUsage(publishCtx, snap.TenantID, billingAccountRef, message); err != nil {
 		p.logger.Error("failed to publish InferenceUsage to kafka (request_id=%s): %v", snap.RequestID, err)
-		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypePublishFailed, err.Error(), externalTransactionID, message)
+		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypePublishFailed, pipelineErrorStatusFailed, err.Error(), externalTransactionID, message)
+	}
+	if snap.BalanceUnchecked != "" {
+		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypeBalanceUnchecked, pipelineErrorStatusUnchecked, snap.BalanceUnchecked, externalTransactionID, message)
 	}
 }
 

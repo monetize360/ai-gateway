@@ -256,15 +256,40 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	if err != nil {
 		return p.rejectOrSkip(req, err.Error())
 	}
-	if !prepaid {
+	budgetBuckets := p.budgetBuckets(ctx)
+	if !prepaid && len(budgetBuckets) == 0 && ctx.Value(budgetHoldContextKey) == nil {
 		return req, nil, nil // rating debits no wallet for a postpaid account.
 	}
 	estimated, err := p.estimate(req, provider, model)
 	if err != nil {
+		if !prepaid {
+			// Governance checked the budgets against their spend. Only requests in flight are not counted.
+			p.logger.Warn("budget hold skipped: %v", err)
+			return req, nil, nil
+		}
 		return p.rejectOrSkip(req, err.Error())
 	}
 	resource := string(provider) + "/" + model
 	amount := estimated.amount()
+	if err := p.holdBudgets(ctx, tenantID, requestID, amount, budgetBuckets); err != nil {
+		var exceeded *budgetExceededError
+		switch {
+		case isRedisUnreachable(err):
+			p.passUnchecked(ctx, err)
+			return req, nil, nil // the wallet hold needs the same Redis.
+		case errors.As(err, &exceeded):
+			return req, budgetHoldRejection(err), nil
+		case errors.Is(err, errRedisBalancesUnavailable):
+			p.logger.Error("budget hold skipped: tenant %s is not in Redis for bucket_count %d", tenantID, p.redisHolds.bucketCount)
+		case p.failClosed():
+			return req, budgetHoldRejection(err), nil
+		default:
+			p.logger.Warn("budget hold skipped: %v", err)
+		}
+	}
+	if !prepaid {
+		return req, nil, nil
+	}
 	if existing, _ := ctx.Value(reservationContextKey).(*reservation); existing != nil && !existing.Released {
 		// Fallbacks re-run PreLLMHook on the same context and request ID. Reuse the hold
 		// when the new estimate fits and rating would debit the same wallet. A costlier model, or
@@ -281,6 +306,10 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 		}
 		status, replaceErr := p.replaceHold(ctx, existing, funding, tenantID, requestID, amount, resource)
 		if replaceErr != nil {
+			if isRedisUnreachable(replaceErr) {
+				p.passUnchecked(ctx, replaceErr)
+				return req, nil, nil
+			}
 			if p.failClosed() {
 				// Allow cheaper remaining fallbacks to try. A failed release leaves the
 				// original hold in place; a failed re-reserve clears it.
@@ -295,6 +324,10 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 	// carries this same request ID. There is no follow-up start or settle call.
 	holdID, status, err := p.reserve(ctx, tenantID, p.reservePayload(funding, requestID, amount))
 	if err != nil {
+		if isRedisUnreachable(err) {
+			p.passUnchecked(ctx, err)
+			return req, nil, nil
+		}
 		if p.failClosed() {
 			return req, &schemas.LLMPluginShortCircuit{Error: reservationError(status, err.Error())}, nil
 		}
@@ -311,7 +344,7 @@ func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostReq
 }
 
 // PostLLMHook does not release a successful provider call. Rating captures the
-// ACTIVE hold from the InferenceUsage event, and this hook runs before governance
+// ACTIVE wallet hold and drops the budget hold from the InferenceUsage event, and this hook runs before governance
 // publishes that event. A terminal failure with no token usage is abandoned, so
 // the hold is released instead of waiting for expiry.
 func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
@@ -319,6 +352,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.Bifros
 		return result, bifrostErr, nil
 	}
 	existing, _ := ctx.Value(reservationContextKey).(*reservation)
+	budgets, _ := ctx.Value(budgetHoldContextKey).(*budgetHold)
 	if bifrostErr == nil {
 		// A non-error response or stream chunk means the client has received output.
 		// Core only retries or falls back on setup and first-chunk errors, so any
@@ -326,10 +360,17 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.Bifros
 		if existing != nil && result != nil {
 			existing.OutputDelivered = true
 		}
+		if budgets != nil && result != nil {
+			budgets.outputDelivered = true
+		}
 		return result, bifrostErr, nil
 	}
-	if responseHasTokenUsage(result) || attemptWillBeRetried(ctx, bifrostErr, existing != nil && existing.OutputDelivered) {
+	outputDelivered := (existing != nil && existing.OutputDelivered) || (budgets != nil && budgets.outputDelivered)
+	if responseHasTokenUsage(result) || attemptWillBeRetried(ctx, bifrostErr, outputDelivered) {
 		return result, bifrostErr, nil
+	}
+	if budgets != nil {
+		p.releaseBudgets(ctx, budgets)
 	}
 	if existing == nil || existing.Released || existing.ID == "" {
 		return result, bifrostErr, nil

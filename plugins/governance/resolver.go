@@ -51,6 +51,11 @@ type EvaluationRequest struct {
 	BillingUserID string                `json:"billing_user_id,omitempty"` // Body user_id for budgetusage__m.user_id checks
 }
 
+// requestBalanceStore is implemented by stores that can check requests against live amounts.
+type requestBalanceStore interface {
+	LoadRequestBalances(ctx *schemas.BifrostContext, request *EvaluationRequest, userIDs []string, orgID string)
+}
+
 type scopedAccessStore interface {
 	ResolveOrgUnitHierarchyIDs(userIDs ...string) []string
 	GetOrgUnitAllowedModelConfigs(orgUnitIDs []string) []configstoreTables.TableAllowedModelConfig
@@ -209,6 +214,14 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 	// request (the JWT morgId), which is the same org usage publish bills against.
 	orgID := billingOrgID(ctx, vk)
 	accountIDs := r.store.BillingAccountIDs(orgID)
+	virtualKeyUserID := ""
+	if vk != nil && vk.UserID != nil {
+		virtualKeyUserID = strings.TrimSpace(*vk.UserID)
+	}
+	userIDs := uniqueNonEmptyStrings(virtualKeyUserID, request.UserID, request.BillingUserID)
+	if store, ok := r.store.(requestBalanceStore); ok {
+		store.LoadRequestBalances(ctx, request, userIDs, orgID)
+	}
 
 	// 1. Billing service behind the model.
 	if model := strings.TrimSpace(request.Model); model != "" {
@@ -241,11 +254,7 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 	}
 
 	// 3. Billing users: the key's own user plus any user carried on the request.
-	virtualKeyUserID := ""
-	if vk != nil && vk.UserID != nil {
-		virtualKeyUserID = strings.TrimSpace(*vk.UserID)
-	}
-	for _, userID := range uniqueNonEmptyStrings(virtualKeyUserID, request.UserID, request.BillingUserID) {
+	for _, userID := range userIDs {
 		if decision, err := r.store.CheckUserBudgetUsage(ctx, userID, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
 			return &EvaluationResult{
 				Decision:   decision,
@@ -256,8 +265,7 @@ func (r *BudgetResolver) EvaluateBudgetUsageRequest(ctx *schemas.BifrostContext,
 	}
 
 	// 4. Org-unit hierarchy (independent of user-scoped BudgetUsage).
-	orgUnitUserIDs := uniqueNonEmptyStrings(virtualKeyUserID, request.UserID, request.BillingUserID)
-	if decision, err := r.store.CheckOrgUnitHierarchyBudgetUsage(ctx, orgUnitUserIDs, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
+	if decision, err := r.store.CheckOrgUnitHierarchyBudgetUsage(ctx, userIDs, accountIDs, request, nil); err != nil || isBudgetViolation(decision) {
 		return &EvaluationResult{
 			Decision:   decision,
 			Reason:     fmt.Sprintf("Org-unit budget exceeded: %s", reasonFromErr(err, decision)),

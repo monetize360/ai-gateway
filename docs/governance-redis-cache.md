@@ -31,12 +31,48 @@ MPilot rating moves them under `mpilot:rcounter:{<tenant_id>}:` and, with more t
 Postgres follows through the balance engine, and after each batch commits MPilot copies the
 changed `balance`, `reserved_balance`, `available_balance`, `current_usage` and `last_reset`
 fields into the governance envelopes and bumps the version, at most once per tenant per second.
-When a Redis version is applied, spend and balances are taken from the Redis envelope. The
+Gateways that read live amounts do not need that copy: once all of them do, set
+`APP_RATING_REDIS_COUNTER_PUBLISH_AMOUNTS_TO_GATEWAY=false` in MPilot. The
 periodic Postgres spend read-back (`tenant_store.refresh_interval_seconds`) stays only for tenants
 that MPilot has not moved to Redis balances. A tenant is on Redis balances when
 `<balance key prefix>:{<tenant_id>}:seeded` exists (prefix: `governance_cache.balance_key_prefix`
 on the Go side, default `mpilot:rcounter`). For such a tenant the Gateway does not read budget usages
 from Postgres at all and does not persist budget period resets; MPilot rating owns both.
+
+### Amount checks
+
+For a tenant on Redis balances every request is checked against the amounts in Redis, not against the
+in-memory copy. Governance reads all budgets that apply to the request and the prepaid wallet in one pipeline
+(`cur`, `ps` of `b:<id>`; `bal`, `res` of `w:<id>`), before each attempt. Limits, soft-limit flags and account
+links still come from the in-memory configuration. Routing rules that test `budget_used` and the billing alert
+scan read the same live amounts.
+
+- **Redis is unreachable** (no connection, no answer within 250 ms, or a server that is loading, failing over or
+  full): the request passes without an amount check, whatever `fail_closed` says. Access, model and rate-limit
+  checks still apply. Usage is published to Kafka as usual, and the request is also stored with its usage in the
+  tenant's `billing_pipeline_error__m` table (`error_type = 'BalanceUnchecked'`, `status = 'UNCHECKED'`).
+  Those rows are a record, not a queue: the usage is rated from Kafka. An alert scan is left to the next minute.
+- **Redis answers with an error**, for example a missing ACL rule: the last loaded amounts are checked and the
+  error is logged.
+- **The amount is not in Redis** (a budget without a scoped account, or keys being moved to another
+  `bucket-count`): the last loaded amount is checked.
+
+A tenant whose amounts are owned by Postgres is always checked against the last loaded amounts.
+
+### Budget holds
+
+With `balance_redis` configured, the `billing-reservation` plugin also holds the estimated cost of a request on
+every hard-limited budget it counts toward, for prepaid and postpaid accounts. A request is refused with
+`402 budget_exceeded` when spend, holds of other requests and its own estimate exceed the limit, so parallel requests
+cannot pass a limit together. The hold is placed directly in Redis (`budget-holds.lua`, a copy of MPilot's file)
+under the request id. MPilot rating drops it in the same step that adds the real cost. A request that fails without
+usage releases it at once, and any other hold lapses after `hold_ttl_seconds`, for example when the usage costs
+nothing. A fallback attempt keeps, replaces or drops the hold of the attempt before it.
+
+MPilot must run a release that knows budget holds before the gateway places them. An older rating leaves every hold
+in place until it expires, which blocks budgets too early.
+
+### Wallet holds
 
 The `billing-reservation` plugin reserves and releases wallet holds directly in that Redis when
 `balance_redis` is configured (`address`, `username`, `password`, `database`, `tls`, `key_prefix`,
@@ -90,8 +126,8 @@ wallet holds route to `{<tenant_id>:<b>}` alongside MPilot's rating debits; the 
 live-balance check (`<balance_key_prefix>:{<tenant_id>}:seeded`) stays unchanged.
 
 Use a Redis ACL scoped to the configured key prefix and channel, plus read access to
-`<balance_key_prefix>:*:seeded`. MPilot writes that marker to the same Redis as the governance keys, and
-the gateway does not apply a tenant's Redis snapshot while it cannot read it. `balance_redis` needs read
+`<balance_key_prefix>:*`. MPilot writes the live amounts and their `seeded` markers to the same Redis as the governance keys, and
+the gateway does not apply a tenant's Redis snapshot while it cannot read the marker. `balance_redis` needs read
 and write access to `<key_prefix>:*`. Redis data can
 contain provider and virtual-key configuration; do not expose it through logs,
 metrics, or general-purpose Redis clients.

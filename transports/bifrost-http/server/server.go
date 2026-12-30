@@ -1139,12 +1139,28 @@ func (s *BifrostHTTPServer) prepaidFundingResolver() billingreservation.FundingR
 
 type governanceFundingResolver struct{ config *lib.Config }
 
+var _ billingreservation.BudgetHoldResolver = governanceFundingResolver{}
+
 func (r governanceFundingResolver) ResolvePrepaidFunding(ctx context.Context, orgID, provider, model string) (string, string, bool, error) {
 	govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName)
 	if err != nil {
 		return "", "", false, err
 	}
 	return govPlugin.ResolvePrepaidFunding(ctx, orgID, provider, model)
+}
+
+func (r governanceFundingResolver) ResolveBudgetHolds(ctx context.Context) (string, map[string][]string) {
+	govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName)
+	if err != nil {
+		return "", nil
+	}
+	return govPlugin.ResolveBudgetHolds(ctx)
+}
+
+func (r governanceFundingResolver) MarkBalanceUnchecked(ctx *schemas.BifrostContext, reason string) {
+	if govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName); err == nil {
+		govPlugin.MarkBalanceUnchecked(ctx, reason)
+	}
 }
 
 // SyncLoadedPlugin syncs a loaded plugin to the Bifrost client and updates the plugin status

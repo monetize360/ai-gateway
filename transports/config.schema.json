@@ -1795,7 +1795,7 @@
                     "fail_closed": {
                       "type": "boolean",
                       "default": true,
-                      "description": "Reject provider calls when reservation, tenant identity, or a usable estimate is unavailable."
+                      "description": "Reject provider calls when reservation, tenant identity, or a usable estimate is unavailable. An unreachable balance_redis is the exception: the request then passes and is recorded as unchecked."
                     },
                     "default_input_tokens": {
                       "type": "integer",
@@ -1841,7 +1841,7 @@
                     },
                     "balance_redis": {
                       "type": "object",
-                      "description": "Redis that holds MPilot's live wallet balances (app.rating.redis-counter.*). When set, holds are reserved and released there directly; the wallet-hold API serves only calls that cannot run in Redis.",
+                      "description": "Redis that holds MPilot's live wallet balances (app.rating.redis-counter.*). When set, wallet holds and budget holds are placed there directly; the wallet-hold API serves only wallet holds that cannot run in Redis. Without it there are no budget holds.",
                       "properties": {
                         "address": {
                           "description": "host:port, or a comma separated seed node list when cluster is true (plain string or env var reference).",

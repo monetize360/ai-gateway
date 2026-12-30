@@ -125,15 +125,18 @@ type walletOpResult struct {
 type holdError struct {
 	status  int
 	message string
+	// unreachable is true when Redis did not serve the call; the request then passes without a hold.
+	unreachable bool
 }
 
 func (e *holdError) Error() string { return e.message }
 
 type redisHoldStore struct {
-	client      redis.UniversalClient
-	script      *redis.Script
-	keyPrefix   string
-	bucketCount int
+	client       redis.UniversalClient
+	script       *redis.Script
+	budgetScript *redis.Script
+	keyPrefix    string
+	bucketCount  int
 }
 
 func newRedisHoldStore(config *BalanceRedisConfig) (*redisHoldStore, error) {
@@ -158,14 +161,17 @@ func newRedisHoldStore(config *BalanceRedisConfig) (*redisHoldStore, error) {
 			Username:  envValue(config.Username),
 			Password:  envValue(config.Password),
 			TLSConfig: tlsConfig,
+			// Without it a server that accepts connections but hangs ignores timeout_ms.
+			ContextTimeoutEnabled: true,
 		})
 	} else {
 		client = redis.NewClient(&redis.Options{
-			Addr:      address,
-			Username:  envValue(config.Username),
-			Password:  envValue(config.Password),
-			DB:        config.Database,
-			TLSConfig: tlsConfig,
+			Addr:                  address,
+			Username:              envValue(config.Username),
+			Password:              envValue(config.Password),
+			DB:                    config.Database,
+			TLSConfig:             tlsConfig,
+			ContextTimeoutEnabled: true,
 		})
 	}
 	keyPrefix := strings.TrimSpace(config.KeyPrefix)
@@ -181,10 +187,11 @@ func newRedisHoldStore(config *BalanceRedisConfig) (*redisHoldStore, error) {
 		return nil, fmt.Errorf("balance_redis.bucket_count must be <= %d, got %d", maxBalanceBucketCount, bucketCount)
 	}
 	return &redisHoldStore{
-		client:      client,
-		script:      redis.NewScript(walletOpsScript),
-		keyPrefix:   keyPrefix,
-		bucketCount: bucketCount,
+		client:       client,
+		script:       redis.NewScript(walletOpsScript),
+		budgetScript: redis.NewScript(budgetHoldsScript),
+		keyPrefix:    keyPrefix,
+		bucketCount:  bucketCount,
 	}, nil
 }
 
@@ -217,12 +224,15 @@ func (s *redisHoldStore) runOnWallet(
 	ctx context.Context, resolvePrefix func() (string, error), operation string, arguments map[string]any,
 	retryElsewhere func(prefix, failure string) (bool, error),
 ) (*walletOpResult, error) {
-	for {
+	for waited := false; ; waited = true {
 		prefix, err := resolvePrefix()
 		if err != nil {
 			return nil, err
 		}
 		result, err := s.run(ctx, prefix, operation, arguments)
+		if err != nil && waited && ctx.Err() != nil {
+			return nil, errWalletStillMoving // the wait used up the time, Redis itself answers
+		}
 		if err != nil || result.Err == "" {
 			return result, err
 		}
@@ -241,10 +251,12 @@ func (s *redisHoldStore) runOnWallet(
 // walletMoving is the script's answer while the wallet is being copied to another bucket.
 const walletMoving = "WALLET_MOVING"
 
+var errWalletStillMoving = &holdError{status: http.StatusServiceUnavailable, message: "the wallet is moving to another Redis bucket"}
+
 func waitForWalletMove(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
-		return &holdError{status: http.StatusServiceUnavailable, message: "the wallet is moving to another Redis bucket"}
+		return errWalletStillMoving
 	case <-time.After(walletMovePoll):
 		return nil
 	}
@@ -288,7 +300,8 @@ func (s *redisHoldStore) scriptArguments(prefix, operation string, arguments map
 }
 
 func balanceStoreError(err error) error {
-	return &holdError{status: http.StatusServiceUnavailable, message: "live balance store: " + err.Error()}
+	return &holdError{status: http.StatusServiceUnavailable, message: "live balance store: " + err.Error(),
+		unreachable: redisUnavailable(err)}
 }
 
 func decodeWalletOpResult(raw string) (*walletOpResult, error) {

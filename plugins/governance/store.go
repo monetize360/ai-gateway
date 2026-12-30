@@ -60,6 +60,10 @@ type LocalGovernanceStore struct {
 	// Redis. Spend and balances then come from the Redis envelopes, Postgres is never read for
 	// them, and spend resets are left to MPilot rating (which also writes the ledger).
 	redisBalances atomic.Bool
+	// liveBalanceReader reads this tenant's current amounts from Redis; nil without a governance cache.
+	// It and tenantID are set before the store is shared.
+	liveBalanceReader liveBalanceReader
+	tenantID          string
 
 	// spendMu serializes every write of BudgetUsage spend from the database
 	// (full loads, Redis applies, and the periodic spend refresh) so an older
@@ -1689,9 +1693,14 @@ func (gs *LocalGovernanceStore) CheckBudgetUsage(ctx context.Context, entityWise
 		baselines = map[string]float64{}
 	}
 	now := time.Now()
+	balances := requestBalancesFrom(ctx)
 	for entity, usages := range entityWiseUsages {
 		for _, usage := range usages {
 			if usage == nil {
+				continue
+			}
+			usage, checkable := balances.currentBudgetUsage(usage)
+			if !checkable {
 				continue
 			}
 			if isBudgetUsagePeriodExpired(usage, now) {
@@ -2108,7 +2117,8 @@ func (gs *LocalGovernanceStore) CheckPrepaidWallet(ctx context.Context, orgID st
 	if wallet == nil {
 		return DecisionWalletInsufficient, fmt.Errorf("account %s has no eligible wallet", accountIDs[0])
 	}
-	if leafAccount.IsPrepaid && walletFunds(wallet) <= 0 {
+	wallet, checkable := requestBalancesFrom(ctx).currentWallet(wallet)
+	if leafAccount.IsPrepaid && checkable && walletFunds(wallet) <= 0 {
 		return DecisionWalletInsufficient, fmt.Errorf("prepaid account %s wallet has no remaining funds", accountIDs[0])
 	}
 	return DecisionAllow, nil
@@ -4625,49 +4635,14 @@ func (gs *LocalGovernanceStore) GetRoutingProgram(ctx context.Context, rule *con
 // chain of the key's organization. An organization mapped to several accounts is skipped —
 // PreLLM rejects that ambiguity, and routing must not guess which account applies.
 func (gs *LocalGovernanceStore) budgetUsagesForRequest(model string, provider schemas.ModelProvider, vk *configstoreTables.TableVirtualKey) []*configstoreTables.TableBudgetUsage {
-	var usages []*configstoreTables.TableBudgetUsage
-	appendScope := func(match func(*configstoreTables.TableBudgetUsage) bool) {
-		for _, scoped := range gs.collectBudgetUsagesByOwnerFK("Request", match) {
-			usages = append(usages, scoped...)
-		}
-	}
-	var accountIDs []string
+	var userIDs, accountIDs []string
 	if vk != nil {
 		accountIDs = gs.BillingAccountIDs(vk.GovernanceScopeOrgIDString())
-	}
-	if serviceID := gs.ResolveConfigModelServiceID(provider, model); serviceID != "" {
-		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.ServiceID != nil && *u.ServiceID == serviceID && budgetAppliesToAccounts(u, accountIDs)
-		})
-	}
-	if providerID := gs.ResolveConfigProviderID(provider); providerID != "" {
-		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.ProviderID != nil && *u.ProviderID == providerID && budgetAppliesToAccounts(u, accountIDs)
-		})
-	}
-	if vk == nil {
-		return usages
-	}
-	if vk.UserID != nil {
-		if userID := strings.TrimSpace(*vk.UserID); userID != "" {
-			appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-				return u.UserID != nil && *u.UserID == userID && budgetAppliesToAccounts(u, accountIDs)
-			})
-			if leafID := gs.orgUnitIDForUser(userID); leafID != "" {
-				for _, orgUnitID := range gs.orgUnitHierarchyIDs(leafID) {
-					appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-						return u.OrgUnitID != nil && *u.OrgUnitID == orgUnitID && budgetAppliesToAccounts(u, accountIDs)
-					})
-				}
-			}
+		if vk.UserID != nil {
+			userIDs = uniqueNonEmptyStrings(strings.TrimSpace(*vk.UserID))
 		}
 	}
-	for _, accountID := range accountIDs {
-		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.AccountID != nil && *u.AccountID == accountID
-		})
-	}
-	return usages
+	return gs.requestBudgetUsages(model, provider, userIDs, accountIDs)
 }
 
 // GetBudgetAndRateLimitStatus returns the current budget and rate limit status for provider and model combination
@@ -4730,7 +4705,7 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx context.Context,
 	}
 
 	// Budget status comes from the BudgetUsage rows governing this request.
-	applyBudgetUsageStatus(gs.budgetUsagesForRequest(model, provider, vk), budgetBaselines, result)
+	applyBudgetUsageStatus(gs.liveBudgetUsages(ctx, gs.budgetUsagesForRequest(model, provider, vk)), budgetBaselines, result)
 	return result
 }
 
