@@ -84,6 +84,15 @@ value of `{<tenant_id>}:seeded` and of every `{<tenant_id>:<b>}:seeded`; the res
 checks the marker of the bucket it writes. While MPilot moves a wallet to another bucket the script answers
 `WALLET_MOVING`, and the plugin retries until its `timeout_ms`.
 
+When Kafka does not take a hold update, the hold stands and the request passes: Redis enforces the balance. The
+update waits in the hash `<key_prefix>:{<tenant_id>}:ho`, and MPilot's worker sends it later. For 5 seconds after a
+failure the next updates of that tenant go straight to the hash, so an outage does not slow every request. Only when
+Redis cannot keep the update either is the hold given up and `fail_closed` applies. MPilot must run a release with
+`WalletHoldOutbox` first; without it, Postgres does not learn of these holds.
+
+This covers holds only. Usage that Kafka does not take is stored as `FAILED` in `billing_pipeline_error__m` and is
+not sent again automatically, so it is not billed until someone replays it.
+
 Each hold goes on the wallet rating will debit: governance resolves the leaf billing account of the request's
 organization and that account's wallet for the model's service, or its wallet without a service. Requests of a
 postpaid account take no hold. `tenant_funding` is used only when the governance plugin is not loaded.

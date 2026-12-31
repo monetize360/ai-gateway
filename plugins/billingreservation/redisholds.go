@@ -688,8 +688,8 @@ func (p *Plugin) currentBalancePublisher() BalanceEventPublisher {
 	return p.balancePublisher
 }
 
-// reserveInRedis reserves the hold in Redis and publishes the balance update that makes Postgres
-// follow. It returns errRedisBalancesUnavailable when the HTTP API must serve the call instead.
+// reserveInRedis reserves the hold in Redis and sends the balance update that makes Postgres
+// follow (see sendHoldUpdate). It returns errRedisBalancesUnavailable when the HTTP API must serve the call instead.
 func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload reserveRequest) (string, int, error) {
 	publisher := p.currentBalancePublisher()
 	if p.redisHolds == nil || publisher == nil {
@@ -726,7 +726,7 @@ func (p *Plugin) reserveInRedis(ctx context.Context, tenantID string, payload re
 			ExpiresAtMillis: &expiresAtMillis,
 		}},
 	}
-	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {
+	if err := p.sendHoldUpdate(ctx, publisher, tenantID, create); err != nil {
 		p.giveUpHold(ctx, tenantID, payload.AccountID, use)
 		return "", http.StatusServiceUnavailable, fmt.Errorf("publish balance update: %w", err)
 	}
@@ -748,7 +748,7 @@ func (p *Plugin) giveUpHold(ctx context.Context, tenantID, accountID string, use
 // republishHold sends the CREATE of a hold that already existed, because the call that created it may
 // have stopped before publishing. MPilot ignores a CREATE for a hold it already has. The reserved delta
 // is zero because this call reserved nothing; MPilot does not apply that field, it copies the reserved
-// balance from Redis. When publishing fails the hold is released only if
+// balance from Redis. When the update can be neither sent nor kept, the hold is released only if
 // no other request uses it.
 func (p *Plugin) republishHold(
 	ctx context.Context, publisher BalanceEventPublisher, tenantID string, payload reserveRequest,
@@ -769,7 +769,7 @@ func (p *Plugin) republishHold(
 			ExpiresAtMillis: &expiresAtMillis,
 		}},
 	}
-	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, create); err != nil {
+	if err := p.sendHoldUpdate(ctx, publisher, tenantID, create); err != nil {
 		p.giveUpHold(ctx, tenantID, payload.AccountID, use)
 		return "", http.StatusServiceUnavailable, fmt.Errorf("publish balance update: %w", err)
 	}
@@ -842,10 +842,9 @@ func (p *Plugin) releaseInRedis(ctx context.Context, tenantID, holdID string) (i
 		ReservedDeltaMicro: -amountMicro,
 		HoldChanges:        []holdChange{{Operation: "RELEASE", HoldID: holdID}},
 	}
-	if err := p.publishBalanceUpdate(ctx, publisher, tenantID, release); err != nil {
-		// The funds are free in Redis, which enforces balances; Postgres keeps the reservation until
-		// reconciliation reports the reserved-balance drift.
-		p.logger.Error("billing reservation: hold %s was released in Redis but its balance update failed: %v", holdID, err)
+	if err := p.sendHoldUpdate(ctx, publisher, tenantID, release); err != nil {
+		// The funds are free in Redis, which enforces balances. Postgres shows the hold as active until then.
+		p.logger.Error("billing reservation: hold %s was released in Redis but its balance update is lost: %v", holdID, err)
 	}
 	return http.StatusOK, nil
 }

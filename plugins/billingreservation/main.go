@@ -152,6 +152,8 @@ type Plugin struct {
 	publisherMu      sync.RWMutex
 	balancePublisher BalanceEventPublisher
 	fundingResolver  FundingResolver
+	// kafkaPausedUntil maps a tenant id to the time.Time until which its hold updates skip Kafka.
+	kafkaPausedUntil sync.Map
 }
 
 func Init(config *Config, catalog *modelcatalog.ModelCatalog, logger schemas.Logger) (*Plugin, error) {
