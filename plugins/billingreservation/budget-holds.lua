@@ -61,34 +61,54 @@ local function drop(hold)
   redis.call('ZREM', expiryIndex, hold.r)
 end
 
+-- Drops a batch of overdue holds. Returns whether more may be left.
+local function dropOverdue()
+  local overdue = redis.call('ZRANGEBYSCORE', expiryIndex, '-inf', now, 'LIMIT', 0, EXPIRE_LIMIT)
+  for _, requestId in ipairs(overdue) do
+    local hold = find(requestId)
+    if hold then drop(hold) else redis.call('ZREM', expiryIndex, requestId) end
+  end
+  return #overdue == EXPIRE_LIMIT
+end
+
 if op == 'RESERVE' then
-  for _, requestId in ipairs(redis.call('ZRANGEBYSCORE', expiryIndex, '-inf', now, 'LIMIT', 0, EXPIRE_LIMIT)) do
-    local overdue = find(requestId)
-    if overdue then drop(overdue) else redis.call('ZREM', expiryIndex, requestId) end
+  local amount = tonumber(args.m)
+  local previous, rows
+
+  -- Returns the failure of the first budget without room, or nil and fills rows.
+  local function refusal()
+    previous = find(args.r)
+    rows = {}
+    local previouslyHeld = {}
+    if previous then
+      for rowId in string.gmatch(previous.b, '[^,]+') do previouslyHeld[rowId] = num(previous.m) end
+    end
+    for _, rowId in ipairs(args.b) do
+      local v = redis.call('HMGET', prefix .. 'b:' .. rowId, 'cur', 'max', 'soft', 'per', 'ps', 'hld')
+      if v[1] then
+        local current = num(v[1])
+        local period = num(v[4])
+        local periodStart = num(v[5])
+        -- The usage of a finished period no longer counts; rating zeroes it with the next charge.
+        if period > 0 and periodStart > 0 and (now - periodStart) >= period then current = 0 end
+        local held = math.max(0, num(v[6]) - (previouslyHeld[rowId] or 0))
+        if v[3] ~= '1' and current + held + amount > num(v[2]) then
+          return { err = 'EXCEEDED', b = rowId, cur = fmt(current), hld = fmt(held), max = v[2] }
+        end
+        rows[#rows + 1] = rowId
+      end
+    end
+    return nil
   end
 
-  local amount = tonumber(args.m)
-  local previous = find(args.r)
-  local previouslyHeld = {}
-  if previous then
-    for rowId in string.gmatch(previous.b, '[^,]+') do previouslyHeld[rowId] = num(previous.m) end
+  -- One batch per call keeps a reserve short; the rest is dropped only when it would cause a refusal.
+  local moreOverdue = dropOverdue()
+  local refused = refusal()
+  while refused and moreOverdue do
+    moreOverdue = dropOverdue()
+    refused = refusal()
   end
-  local rows = {}
-  for _, rowId in ipairs(args.b) do
-    local v = redis.call('HMGET', prefix .. 'b:' .. rowId, 'cur', 'max', 'soft', 'per', 'ps', 'hld')
-    if v[1] then
-      local current = num(v[1])
-      local period = num(v[4])
-      local periodStart = num(v[5])
-      -- The usage of a finished period no longer counts; rating zeroes it with the next charge.
-      if period > 0 and periodStart > 0 and (now - periodStart) >= period then current = 0 end
-      local held = math.max(0, num(v[6]) - (previouslyHeld[rowId] or 0))
-      if v[3] ~= '1' and current + held + amount > num(v[2]) then
-        return cjson.encode({ err = 'EXCEEDED', b = rowId, cur = fmt(current), hld = fmt(held), max = v[2] })
-      end
-      rows[#rows + 1] = rowId
-    end
-  end
+  if refused then return cjson.encode(refused) end
 
   if previous then drop(previous) end
   for _, rowId in ipairs(rows) do
