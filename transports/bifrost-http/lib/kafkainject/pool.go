@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/tenantstore"
 	kgo "github.com/twmb/franz-go/pkg/kgo"
@@ -29,14 +30,17 @@ type Pool struct {
 	registry tenantstore.Resolver
 	mu       sync.RWMutex
 	entries  map[string]*ProducerEntry
+	usage    *usageBuffer
 }
 
 // NewPool creates an empty producer pool.
-func NewPool(registry tenantstore.Resolver) *Pool {
-	return &Pool{
+func NewPool(registry tenantstore.Resolver, logger schemas.Logger) *Pool {
+	pool := &Pool{
 		registry: registry,
 		entries:  make(map[string]*ProducerEntry),
 	}
+	pool.usage = newUsageBuffer(pool.sendUsage, logger)
+	return pool
 }
 
 func poolKey(tenantID, connectionID, dataSourceID string) string {
@@ -166,8 +170,9 @@ func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefix string) (*ProducerEntry
 	return entry, nil
 }
 
-// Close closes all cached producers.
+// Close sends the usage still in memory, waiting at most usageFlushTimeout, and closes all cached producers.
 func (p *Pool) Close() {
+	p.usage.close(usageFlushTimeout)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, e := range p.entries {
@@ -381,20 +386,21 @@ func extractSecretText(v any) string {
 	return ""
 }
 
+func newRecord(topic, key string, value []byte) *kgo.Record {
+	rec := &kgo.Record{Topic: topic, Value: value}
+	if key != "" {
+		rec.Key = []byte(key)
+	}
+	return rec
+}
+
 // ProduceSync publishes a record and waits for broker acknowledgment.
 // Uses async Produce + callback so HTTP goroutines can pipeline in-flight records.
 func ProduceSync(ctx context.Context, entry *ProducerEntry, key string, value []byte) (topic string, partition int32, offset int64, err error) {
 	if entry == nil || entry.Client == nil {
 		return "", 0, 0, fmt.Errorf("kafka producer not available")
 	}
-	payload := append([]byte(nil), value...)
-	rec := &kgo.Record{
-		Topic: entry.Topic,
-		Value: payload,
-	}
-	if key != "" {
-		rec.Key = []byte(key)
-	}
+	rec := newRecord(entry.Topic, key, append([]byte(nil), value...))
 
 	produceCtx, cancel := context.WithTimeout(ctx, ProduceTimeout)
 	defer cancel()

@@ -2394,8 +2394,7 @@ func (p *GovernancePlugin) publishInferenceUsage(comp *tenantGovernanceComponent
 	publishCtx, cancel := context.WithTimeout(context.Background(), inferenceUsagePublishTimeout)
 	defer cancel()
 	if err := p.usagePublisher.PublishUsage(publishCtx, snap.TenantID, billingAccountRef, message); err != nil {
-		p.logger.Error("failed to publish InferenceUsage to kafka (request_id=%s): %v", snap.RequestID, err)
-		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypePublishFailed, pipelineErrorStatusFailed, err.Error(), externalTransactionID, message)
+		p.logger.Error("lost InferenceUsage (tenant=%s external_transaction_id=%s): %v", snap.TenantID, externalTransactionID, err)
 	}
 	if snap.BalanceUnchecked != "" {
 		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypeBalanceUnchecked, pipelineErrorStatusUnchecked, snap.BalanceUnchecked, externalTransactionID, message)

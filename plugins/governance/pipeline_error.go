@@ -16,20 +16,17 @@ const (
 	gatewayPublishStageID = "a7c4e1b8-9d26-4f53-8c10-6e2b5a9d3f74"
 
 	billingPipelineErrorTable = "billing_pipeline_error__m"
-	pipelineErrorStatusFailed = "FAILED"
 	// pipelineErrorStatusUnchecked marks a request that passed while Redis was unavailable.
 	pipelineErrorStatusUnchecked = "UNCHECKED"
 
-	pipelineErrorTypePublishFailed    = "PublishFailed"
 	pipelineErrorTypeBalanceUnchecked = "BalanceUnchecked"
 
 	maxPipelineErrorMessageLength = 4000
 	maxPipelineErrorPayloadChars  = 16384
 )
 
-// recordBillingPipelineError inserts a usage event that failed to publish, or whose
-// request passed unchecked, into the tenant BillingPipelineError table. Recording is best-effort: a
-// write failure is logged and never returned to the caller.
+// recordBillingPipelineError inserts a usage event whose request passed unchecked into the tenant
+// BillingPipelineError table. Recording is best-effort: a write failure is logged and never returned to the caller.
 func (p *GovernancePlugin) recordBillingPipelineError(
 	ctx context.Context,
 	tenantID, errorType, status, errorMessage, externalTransactionID string,

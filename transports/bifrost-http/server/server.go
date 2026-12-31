@@ -1768,7 +1768,7 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		if _, err := kafkainject.StandardBootstrapServers(); err != nil {
 			return fmt.Errorf("failed to initialize kafka usage publish: %w", err)
 		}
-		kafkaPool := kafkainject.NewPool(s.Config.Registry())
+		kafkaPool := kafkainject.NewPool(s.Config.Registry(), logger)
 		kafkaSchemaCache := kafkainject.NewSchemaCache(s.Config.Registry())
 		s.KafkaIngestHandler = handlers.NewKafkaIngestHandlerWithPool(s.Config.Registry(), kafkaPool, kafkaSchemaCache)
 		if govPlugin, govErr := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName); govErr == nil {
@@ -1833,10 +1833,6 @@ func (s *BifrostHTTPServer) Start() error {
 			logger.Info("closing realtime transport sessions...")
 			s.IntegrationHandler.Close()
 		}
-		if s.KafkaIngestHandler != nil {
-			logger.Info("closing kafka ingest producers...")
-			s.KafkaIngestHandler.Close()
-		}
 		// Create shutdown context with timeout
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -1890,6 +1886,11 @@ func (s *BifrostHTTPServer) Start() error {
 			logger.Info("cleanup completed")
 		case <-shutdownCtx.Done():
 			logger.Warn("cleanup timed out after 30 seconds")
+		}
+		// Last, because requests publish their usage until the client has shut down.
+		if s.KafkaIngestHandler != nil {
+			logger.Info("sending buffered usage and closing kafka producers...")
+			s.KafkaIngestHandler.Close()
 		}
 
 	case err := <-errChan:

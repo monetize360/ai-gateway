@@ -90,8 +90,14 @@ failure the next updates of that tenant go straight to the hash, so an outage do
 Redis cannot keep the update either is the hold given up and `fail_closed` applies. MPilot must run a release with
 `WalletHoldOutbox` first; without it, Postgres does not learn of these holds.
 
-This covers holds only. Usage that Kafka does not take is stored as `FAILED` in `billing_pipeline_error__m` and is
-not sent again automatically, so it is not billed until someone replays it.
+Usage that Kafka does not take is kept in the memory of the gateway instance that served the request and tried again
+every 5 seconds until Kafka takes it. While a tenant has usage waiting, its new usage joins it. MPilot rates each
+`externalTransactionId` once, so an event that is sent twice is charged once. Nothing is written to MPilot, so usage
+is lost, and never billed, when:
+
+- the instance crashes or is killed while usage waits. A normal shutdown tries once more for 10 seconds, then logs how
+  many events are lost;
+- more than 256 MiB waits in one instance, roughly 300,000 requests. Each event lost this way is logged.
 
 Each hold goes on the wallet rating will debit: governance resolves the leaf billing account of the request's
 organization and that account's wallet for the model's service, or its wallet without a service. Requests of a

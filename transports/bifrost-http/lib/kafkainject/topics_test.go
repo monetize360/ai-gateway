@@ -1,6 +1,11 @@
 package kafkainject
 
-import "testing"
+import (
+	"testing"
+
+	bifrost "github.com/maximhq/bifrost/core"
+	"github.com/maximhq/bifrost/core/schemas"
+)
 
 // The defaults and variable names must match app.kafka.*.topic-prefix in MPilot's application.properties.
 func TestStandardTopicsMatchMPilot(t *testing.T) {
@@ -31,7 +36,7 @@ func TestStandardTopicsMatchMPilot(t *testing.T) {
 				t.Setenv(name, tt.environment[name])
 			}
 			t.Setenv(KafkaBootstrapServersEnv, "localhost:9092")
-			pool := NewPool(nil)
+			pool := NewPool(nil, bifrost.NewDefaultLogger(schemas.LogLevelError))
 			defer pool.Close()
 			usage, err := pool.GetOrCreateStandard(tenantID)
 			if err != nil {
