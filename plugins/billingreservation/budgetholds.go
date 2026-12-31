@@ -59,8 +59,8 @@ type budgetHoldResult struct {
 }
 
 func (p *Plugin) budgetHoldResolver() BudgetHoldResolver {
-	p.publisherMu.RLock()
-	defer p.publisherMu.RUnlock()
+	p.resolverMu.RLock()
+	defer p.resolverMu.RUnlock()
 	resolver, _ := p.fundingResolver.(BudgetHoldResolver)
 	return resolver
 }

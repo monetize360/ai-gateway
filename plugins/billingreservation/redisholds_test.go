@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -25,22 +24,6 @@ const (
 	testAccount = "account-1"
 	testWallet  = "wallet-1"
 )
-
-type balanceRecorder struct {
-	mu       sync.Mutex
-	messages []balanceUpdateMessage
-}
-
-func (r *balanceRecorder) PublishBalance(_ context.Context, _, _ string, payload []byte) error {
-	var message balanceUpdateMessage
-	if err := json.Unmarshal(payload, &message); err != nil {
-		return err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.messages = append(r.messages, message)
-	return nil
-}
 
 type fundingFunc func(orgID, provider, model string) (string, string, bool, error)
 
@@ -79,7 +62,7 @@ func startRedis(t *testing.T) string {
 	return ""
 }
 
-func newRedisPlugin(t *testing.T, config Config) (*Plugin, *balanceRecorder) {
+func newRedisPlugin(t *testing.T, config Config) *Plugin {
 	t.Helper()
 	config.BaseURL = "http://127.0.0.1:1"
 	config.TimeoutMS = 1000
@@ -89,9 +72,7 @@ func newRedisPlugin(t *testing.T, config Config) (*Plugin, *balanceRecorder) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = plugin.Cleanup() })
-	recorder := &balanceRecorder{}
-	plugin.SetBalanceEventPublisher(recorder)
-	return plugin, recorder
+	return plugin
 }
 
 // seedWallet writes a wallet with a balance of 10 into the bucket of its account, like MPilot's seeder.
@@ -128,7 +109,7 @@ func holdPayload(requestID string, allowOverage bool) reserveRequest {
 
 func TestRedisHoldCarriesOverageAndReleases(t *testing.T) {
 	t.Parallel()
-	plugin, recorder := newRedisPlugin(t, Config{})
+	plugin := newRedisPlugin(t, Config{})
 	_, prefix := seedWallet(t, plugin.redisHolds)
 	ctx := context.Background()
 	for _, allowOverage := range []bool{true, false} {
@@ -137,15 +118,17 @@ func TestRedisHoldCarriesOverageAndReleases(t *testing.T) {
 		must(t, err)
 		over, err := plugin.redisHolds.client.HGet(ctx, prefix+"h:"+testWallet+":"+requestID, "over").Result()
 		must(t, err)
-		created := recorder.messages[len(recorder.messages)-1].HoldChanges[0]
-		if (over == "1") != allowOverage || created.AllowOverage != allowOverage {
-			t.Fatalf("overage in Redis = %s, published = %v, want %v", over, created.AllowOverage, allowOverage)
+		if (over == "1") != allowOverage {
+			t.Fatalf("overage in Redis = %s, want %v", over, allowOverage)
 		}
 		if got := reserved(t, plugin.redisHolds, prefix+"w:"+testWallet); got != "4000000" {
 			t.Fatalf("reserved = %s", got)
 		}
-		_, err = plugin.release(ctx, testTenant, holdID, requestID)
-		must(t, err)
+		// The second release stands for one whose first reply was lost.
+		for range 2 {
+			_, err = plugin.release(ctx, testTenant, holdID, requestID)
+			must(t, err)
+		}
 		if got := reserved(t, plugin.redisHolds, prefix+"w:"+testWallet); got != "0" {
 			t.Fatalf("reserved after release = %s", got)
 		}
@@ -182,38 +165,50 @@ func moveWallet(t *testing.T, store *redisHoldStore, bucket int, prefix, holdID,
 	}
 }
 
-func TestRedisReleaseAndGiveUpFollowAMovingWallet(t *testing.T) {
+func TestRedisReleaseFollowsAMovingWallet(t *testing.T) {
 	t.Parallel()
-	for _, operation := range []string{"release", "give up"} {
-		t.Run(operation, func(t *testing.T) {
-			t.Parallel()
-			plugin, _ := newRedisPlugin(t, Config{})
-			store := plugin.redisHolds
-			bucket, prefix := seedWallet(t, store)
-			ctx := context.Background()
-			holdID, _, err := plugin.reserve(ctx, testTenant, holdPayload("request-1", true))
-			must(t, err)
-			targetPrefix, finishMove := moveWallet(t, store, bucket, prefix, holdID, "request-1")
-			time.AfterFunc(100*time.Millisecond, finishMove)
-			if operation == "release" {
-				_, err = plugin.release(ctx, testTenant, holdID, "request-1")
-			} else {
-				err = store.giveUp(ctx, testTenant, testAccount, &holdUse{hold: &walletOpHold{ID: holdID}})
-			}
-			must(t, err)
-			if got := reserved(t, store, targetPrefix+"w:"+testWallet); got != "0" {
-				t.Fatalf("reserved in the new bucket = %s, want 0", got)
-			}
-			if store.client.Exists(ctx, prefix+"w:"+testWallet).Val() != 0 {
-				t.Fatal("the release recreated the wallet in the bucket it left")
-			}
-		})
+	plugin := newRedisPlugin(t, Config{})
+	store := plugin.redisHolds
+	bucket, prefix := seedWallet(t, store)
+	ctx := context.Background()
+	holdID, _, err := plugin.reserve(ctx, testTenant, holdPayload("request-1", true))
+	must(t, err)
+	targetPrefix, finishMove := moveWallet(t, store, bucket, prefix, holdID, "request-1")
+	time.AfterFunc(100*time.Millisecond, finishMove)
+	_, err = plugin.release(ctx, testTenant, holdID, "request-1")
+	must(t, err)
+	if got := reserved(t, store, targetPrefix+"w:"+testWallet); got != "0" {
+		t.Fatalf("reserved in the new bucket = %s, want 0", got)
+	}
+	if store.client.Exists(ctx, prefix+"w:"+testWallet).Val() != 0 {
+		t.Fatal("the release recreated the wallet in the bucket it left")
+	}
+}
+
+func TestALateReleaseDoesNotFreeANewerHoldOfTheSameRequest(t *testing.T) {
+	t.Parallel()
+	plugin := newRedisPlugin(t, Config{})
+	_, prefix := seedWallet(t, plugin.redisHolds)
+	ctx := context.Background()
+	first, _, err := plugin.reserve(ctx, testTenant, holdPayload("request-1", true))
+	must(t, err)
+	_, err = plugin.release(ctx, testTenant, first, "request-1")
+	must(t, err)
+	second, status, err := plugin.reserve(ctx, testTenant, holdPayload("request-1", true))
+	must(t, err)
+	if second == first || status != http.StatusCreated {
+		t.Fatalf("second hold = %s (%d), first = %s", second, status, first)
+	}
+	_, err = plugin.release(ctx, testTenant, first, "request-1")
+	must(t, err)
+	if got := reserved(t, plugin.redisHolds, prefix+"w:"+testWallet); got != "4000000" {
+		t.Fatalf("reserved = %s, want the second hold", got)
 	}
 }
 
 func TestRedisReserveWaitsForAnArrivingWallet(t *testing.T) {
 	t.Parallel()
-	plugin, _ := newRedisPlugin(t, Config{})
+	plugin := newRedisPlugin(t, Config{})
 	store := plugin.redisHolds
 	bucket, prefix := seedWallet(t, store)
 	ctx := context.Background()

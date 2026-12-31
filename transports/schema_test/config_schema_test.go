@@ -778,7 +778,7 @@ func TestSchemaBillingReservationBalanceRedis(t *testing.T) {
 		config    string
 		wantError bool
 	}{
-		{name: "all fields", config: `{"allow_overage":false,"balance_redis":{"address":"env.REDIS_ADDRESS","username":"u","password":"env.REDIS_PASSWORD","database":0,"tls":true,"cluster":true,"key_prefix":"mpilot:rcounter","bucket_count":48,"publish_timeout_ms":2000}}`},
+		{name: "all fields", config: `{"allow_overage":false,"balance_redis":{"address":"env.REDIS_ADDRESS","username":"u","password":"env.REDIS_PASSWORD","database":0,"tls":true,"cluster":true,"key_prefix":"mpilot:rcounter","bucket_count":48}}`},
 		{name: "address only", config: `{"balance_redis":{"address":"localhost:6379"}}`},
 		{name: "missing address", config: `{"balance_redis":{"bucket_count":48}}`, wantError: true},
 		{name: "too many buckets", config: `{"balance_redis":{"address":"localhost:6379","bucket_count":257}}`, wantError: true},

@@ -48,7 +48,7 @@ func (r *budgetResolver) MarkBalanceUnchecked(_ *schemas.BifrostContext, reason 
 func newBudgetPlugin(t *testing.T, resolver *budgetResolver) *Plugin {
 	t.Helper()
 	free, two, four := 0.0, 2.0, 4.0
-	plugin, _ := newRedisPlugin(t, Config{DefaultInputTokens: 1, ModelEstimates: map[string]ModelEstimate{
+	plugin := newRedisPlugin(t, Config{DefaultInputTokens: 1, ModelEstimates: map[string]ModelEstimate{
 		"openai/cheap": {InputCostPerToken: &free, OutputCostPerToken: &two, MaxOutputTokens: 1},
 		"openai/dear":  {InputCostPerToken: &free, OutputCostPerToken: &four, MaxOutputTokens: 1},
 		"openai/free":  {InputCostPerToken: &free, OutputCostPerToken: &free, MaxOutputTokens: 1},
@@ -250,7 +250,6 @@ func TestRequestsPassAndAreMarkedWhenRedisIsUnreachable(t *testing.T) {
 				}, nil, bifrost.NewNoOpLogger())
 				must(t, err)
 				t.Cleanup(func() { _ = plugin.Cleanup() })
-				plugin.SetBalanceEventPublisher(&balanceRecorder{})
 				resolver := &budgetResolver{prepaid: true, budgets: budgetsByAccount}
 				plugin.SetFundingResolver(resolver)
 

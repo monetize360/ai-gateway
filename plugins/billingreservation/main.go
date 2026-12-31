@@ -148,12 +148,9 @@ type Plugin struct {
 	logger  schemas.Logger
 
 	// redisHolds is set when balance_redis is configured.
-	redisHolds       *redisHoldStore
-	publisherMu      sync.RWMutex
-	balancePublisher BalanceEventPublisher
-	fundingResolver  FundingResolver
-	// kafkaPausedUntil maps a tenant id to the time.Time until which its hold updates skip Kafka.
-	kafkaPausedUntil sync.Map
+	redisHolds      *redisHoldStore
+	resolverMu      sync.RWMutex
+	fundingResolver FundingResolver
 }
 
 func Init(config *Config, catalog *modelcatalog.ModelCatalog, logger schemas.Logger) (*Plugin, error) {
@@ -398,16 +395,16 @@ func (p *Plugin) Cleanup() error {
 
 // SetFundingResolver wires the lookup of the wallet rating will debit. It replaces tenant_funding.
 func (p *Plugin) SetFundingResolver(resolver FundingResolver) {
-	p.publisherMu.Lock()
-	defer p.publisherMu.Unlock()
+	p.resolverMu.Lock()
+	defer p.resolverMu.Unlock()
 	p.fundingResolver = resolver
 }
 
 // funding returns the account and wallet to hold funds on, or prepaid = false when there is none to hold.
 func (p *Plugin) funding(ctx context.Context, tenantID, provider, model string) (funding TenantFunding, prepaid bool, err error) {
-	p.publisherMu.RLock()
+	p.resolverMu.RLock()
 	resolver := p.fundingResolver
-	p.publisherMu.RUnlock()
+	p.resolverMu.RUnlock()
 	if resolver == nil {
 		funding = p.config.TenantFunding[tenantID]
 		if strings.TrimSpace(funding.AccountID) == "" || strings.TrimSpace(funding.WalletID) == "" {

@@ -1885,12 +1885,6 @@
                           "maximum": 256,
                           "default": 48,
                           "description": "Must equal MPilot's app.rating.redis-counter.bucket-count (1 for unbucketed). 0 uses the default."
-                        },
-                        "publish_timeout_ms": {
-                          "type": "integer",
-                          "minimum": 0,
-                          "default": 2000,
-                          "description": "Bounds the Kafka send of a balance update. 0 uses the default."
                         }
                       },
                       "required": ["address"],

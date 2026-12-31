@@ -2553,8 +2553,8 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetUsages(ctx context.Context, sn
 		return nil
 	}
 	if gs.redisBalances.Load() {
-		// MPilot rating resets the period in Redis with the first charge after it ends, and the
-		// balance engine writes the Postgres row and the ledger entry. The in-memory reset above
+		// MPilot rating resets the period in Redis with the first charge after it ends, and its balance
+		// sync writes the Postgres row and the ledger entry. The in-memory reset above
 		// only keeps this node from enforcing an expired period's spend.
 		return nil
 	}

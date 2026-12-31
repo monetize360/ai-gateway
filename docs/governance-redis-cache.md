@@ -27,14 +27,10 @@ refreshes; Redis values never overwrite them.
 
 Budget spend (`BudgetUsage.current_usage`) and wallet balances are live values in Redis.
 MPilot rating moves them under `mpilot:rcounter:{<tenant_id>}:` and, with more than one bucket,
-`mpilot:rcounter:{<tenant_id>:<b>}:` (see GOVERNANCE_REDIS_HANDOFF.md, "Redis balances"),
-Postgres follows through the balance engine, and after each batch commits MPilot copies the
-changed `balance`, `reserved_balance`, `available_balance`, `current_usage` and `last_reset`
-fields into the governance envelopes and bumps the version, at most once per tenant per second.
-Gateways that read live amounts do not need that copy: once all of them do, set
-`APP_RATING_REDIS_COUNTER_PUBLISH_AMOUNTS_TO_GATEWAY=false` in MPilot. The
-periodic Postgres spend read-back (`tenant_store.refresh_interval_seconds`) stays only for tenants
-that MPilot has not moved to Redis balances. A tenant is on Redis balances when
+`mpilot:rcounter:{<tenant_id>:<b>}:`. A job in MPilot copies them to Postgres every few seconds. The
+governance envelopes carry only the amounts of the last edit or reload. The periodic
+Postgres spend read-back (`tenant_store.refresh_interval_seconds`) stays only for tenants that
+MPilot has not moved to Redis balances. A tenant is on Redis balances when
 `<balance key prefix>:{<tenant_id>}:seeded` exists (prefix: `governance_cache.balance_key_prefix`
 on the Go side, default `mpilot:rcounter`). For such a tenant the Gateway does not read budget usages
 from Postgres at all and does not persist budget period resets; MPilot rating owns both.
@@ -76,19 +72,16 @@ in place until it expires, which blocks budgets too early.
 
 The `billing-reservation` plugin reserves and releases wallet holds directly in that Redis when
 `balance_redis` is configured (`address`, `username`, `password`, `database`, `tls`, `key_prefix`,
-`bucket_count`, `cluster`, `publish_timeout_ms`). It publishes the matching balance update to `m360.balance.update_<tenant>`
-(`KAFKA_BALANCE_UPDATE_TOPIC_PREFIX`, the same variable MPilot reads; the older `KAFKA_BALANCE_TOPIC_PREFIX`
-still works when it is unset) so Postgres follows, and falls back to the wallet-hold API for
-tenants that are not seeded for the configured `bucket_count`. MPilot writes the bucket count as the
-value of `{<tenant_id>}:seeded` and of every `{<tenant_id>:<b>}:seeded`; the reserve and release script
-checks the marker of the bucket it writes. While MPilot moves a wallet to another bucket the script answers
-`WALLET_MOVING`, and the plugin retries until its `timeout_ms`.
+`bucket_count`, `cluster`), and falls back to the wallet-hold API for tenants that are not seeded for the configured
+`bucket_count`. Holds exist only in Redis: nothing is published to Kafka for them, so holds keep working while Kafka is
+down. MPilot writes the bucket count as the value of `{<tenant_id>}:seeded` and of every `{<tenant_id>:<b>}:seeded`; the
+reserve and release script checks the marker of the bucket it writes. While MPilot moves a wallet to another bucket the
+script answers `WALLET_MOVING`, and the plugin retries until its `timeout_ms`.
 
-When Kafka does not take a hold update, the hold stands and the request passes: Redis enforces the balance. The
-update waits in the hash `<key_prefix>:{<tenant_id>}:ho`, and MPilot's worker sends it later. For 5 seconds after a
-failure the next updates of that tenant go straight to the hash, so an outage does not slow every request. Only when
-Redis cannot keep the update either is the hold given up and `fail_closed` applies. MPilot must run a release with
-`WalletHoldOutbox` first; without it, Postgres does not learn of these holds.
+Both calls are safe to repeat. A repeated reserve returns the same hold. Redis remembers a released hold for about ten
+minutes, so a repeated release changes nothing, and it never frees a newer hold of the same request. A hold that is
+never released or charged expires at its TTL. Run this Redis with `maxmemory-policy noeviction`, a replica and
+persistence: holds in flight are lost with its data.
 
 Usage that Kafka does not take is kept in the memory of the gateway instance that served the request and tried again
 every 5 seconds until Kafka takes it. While a tenant has usage waiting, its new usage joins it. MPilot rates each

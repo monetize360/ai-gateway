@@ -18,11 +18,15 @@
 --             -> {o, c, av, s}         opening, closing, available, wallet sequence
 -- RESERVE     {w, a, r, m, ov, exp, id}  hold m on wallet w for account a and request r
 --             -> {h = hold, rp = 1 when an identical ACTIVE hold already existed}
+--             A RELEASED or EXPIRED hold no longer owns the request; a captured one does (hc: tombstone).
 -- RELEASE     {id, why}                why is RELEASE or EXPIRE; frees the reservation of an ACTIVE hold
---             -> {h = hold, noop = 1 when the hold was not ACTIVE}
+--             -> {h = hold, noop = 1 when the hold was already over; its st says how it ended}
 -- EXTEND      {id, exp}                move the expiry of an ACTIVE, unexpired hold later
 -- EXPIRE_DUE  {limit}                  expire up to limit overdue holds -> {holds = [...]}
--- A hold object is {id, w, a, r, m, ov, st, exp, cat}.
+-- A hold object is {id, w, a, r, m, ov, st, exp, cat, cap}; cap is the captured amount of a CAPTURED hold.
+--
+-- Redis is the only place holds live. A hold that is over keeps its hash and id for FINISHED_HOLD_SECONDS (a captured
+-- one for the dedup TTL, see apply-rating-batch.lua), so repeating a release or reading the hold still works.
 
 local prefix = ARGV[1]
 local now = tonumber(ARGV[2])
@@ -30,6 +34,7 @@ local op = ARGV[3]
 local args = cjson.decode(ARGV[4])
 local idGrace = tonumber(ARGV[5])
 local expectedLayout = ARGV[6]
+local FINISHED_HOLD_SECONDS = 600
 
 if redis.call('GET', prefix .. 'seeded') ~= expectedLayout then
   return cjson.encode({ err = 'NOT_SEEDED' })
@@ -53,10 +58,10 @@ end
 local function holdKey(walletId, requestId) return prefix .. 'h:' .. walletId .. ':' .. requestId end
 
 local function holdObject(key)
-  local v = redis.call('HMGET', key, 'id', 'wal', 'acct', 'req', 'amt', 'over', 'st', 'exp', 'cat')
+  local v = redis.call('HMGET', key, 'id', 'wal', 'acct', 'req', 'amt', 'over', 'st', 'exp', 'cat', 'cap')
   if not v[1] then return nil end
   return { id = v[1], w = v[2], a = v[3], r = v[4], m = v[5], ov = (v[6] == '1'), st = v[7],
-           exp = v[8], cat = v[9] }
+           exp = v[8], cat = v[9], cap = v[10] or nil }
 end
 
 local function holdByHoldId(holdId)
@@ -85,13 +90,15 @@ local function setBalances(walletId, bal, res)
   end
 end
 
-local function dropHold(key, hold, ref)
+local function endHold(key, hold, ref, status)
   local walletId = hold.w
   local v = redis.call('HMGET', walletKey(walletId), 'bal', 'res')
-  setBalances(walletId, num(v[1]), num(v[2]) - num(hold.m))
-  redis.call('DEL', key)
-  redis.call('DEL', prefix .. 'hid:' .. hold.id)
+  setBalances(walletId, num(v[1]), math.max(0, num(v[2]) - num(hold.m)))
+  redis.call('HSET', key, 'st', status)
+  redis.call('EXPIRE', key, FINISHED_HOLD_SECONDS)
+  redis.call('EXPIRE', prefix .. 'hid:' .. hold.id, FINISHED_HOLD_SECONDS)
   redis.call('ZREM', prefix .. 'hx', ref)
+  hold.st = status
 end
 
 if op == 'ADJUST' then
@@ -134,6 +141,10 @@ elseif op == 'RESERVE' then
     return cjson.encode({ err = 'INSUFFICIENT' })
   end
   setBalances(args.w, balance, reserved + amount)
+  if existing then
+    -- A late release of the finished hold's id must not reach the new hold, which has the same key.
+    redis.call('DEL', key, prefix .. 'hid:' .. existing.id)
+  end
   redis.call('HSET', key, 'id', args.id, 'wal', args.w, 'acct', args.a, 'req', args.r,
     'amt', fmt(amount), 'over', (args.ov == 1) and '1' or '0', 'st', 'ACTIVE',
     'exp', fmt(args.exp), 'cat', fmt(now))
@@ -147,8 +158,7 @@ elseif op == 'RELEASE' then
   if not hold then return cjson.encode({ err = 'HOLD_NOT_FOUND' }) end
   if hold.st ~= 'ACTIVE' then return cjson.encode({ h = hold, noop = 1 }) end
   if isMoving(hold.w) then return cjson.encode({ err = 'WALLET_MOVING', w = hold.w }) end
-  dropHold(key, hold, ref)
-  hold.st = (args.why == 'EXPIRE') and 'EXPIRED' or 'RELEASED'
+  endHold(key, hold, ref, (args.why == 'EXPIRE') and 'EXPIRED' or 'RELEASED')
   return cjson.encode({ h = hold })
 
 elseif op == 'EXTEND' then
@@ -194,8 +204,7 @@ elseif op == 'EXPIRE_DUE' then
         local key = holdKey(walletId, string.sub(ref, separator + 1))
         local hold = holdObject(key)
         if hold and hold.st == 'ACTIVE' then
-          dropHold(key, hold, ref)
-          hold.st = 'EXPIRED'
+          endHold(key, hold, ref, 'EXPIRED')
           expired[#expired + 1] = hold
         else
           redis.call('ZREM', prefix .. 'hx', ref)

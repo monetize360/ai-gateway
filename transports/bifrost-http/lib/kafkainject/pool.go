@@ -100,19 +100,10 @@ func (p *Pool) GetOrCreateBillingAlert(tenantID string) (*ProducerEntry, error) 
 	return p.getOrCreatePrefixedTopic(tenantID, topicPrefix(DefaultBillingAlertTopicPrefix, KafkaBillingAlertTopicPrefixEnv))
 }
 
-// GetOrCreateBalance returns the producer for m360.balance.update_{tenantId}, the topic the
-// MPilot balance engine applies to Postgres.
-func (p *Pool) GetOrCreateBalance(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID,
-		topicPrefix(DefaultBalanceTopicPrefix, KafkaBalanceTopicPrefixEnv, legacyKafkaBalanceTopicPrefixEnv))
-}
-
-// topicPrefix returns the first of envNames that is set, or defaultPrefix.
-func topicPrefix(defaultPrefix string, envNames ...string) string {
-	for _, envName := range envNames {
-		if prefix := strings.TrimSpace(os.Getenv(envName)); prefix != "" {
-			return prefix
-		}
+// topicPrefix returns the value of envName, or defaultPrefix when it is unset.
+func topicPrefix(defaultPrefix, envName string) string {
+	if prefix := strings.TrimSpace(os.Getenv(envName)); prefix != "" {
+		return prefix
 	}
 	return defaultPrefix
 }

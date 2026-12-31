@@ -10,20 +10,14 @@ const (
 	KafkaBootstrapServersEnv        = "KAFKA_BOOTSTRAP_SERVERS"
 	KafkaUsageTopicPrefixEnv        = "KAFKA_USAGE_TOPIC_PREFIX"
 	KafkaBillingAlertTopicPrefixEnv = "KAFKA_BILLING_ALERT_TOPIC_PREFIX"
-	// KafkaBalanceTopicPrefixEnv is the variable MPilot reads, so one value configures both services.
-	KafkaBalanceTopicPrefixEnv = "KAFKA_BALANCE_UPDATE_TOPIC_PREFIX"
-	// legacyKafkaBalanceTopicPrefixEnv is the gateway's earlier name, read when the shared one is unset.
-	legacyKafkaBalanceTopicPrefixEnv = "KAFKA_BALANCE_TOPIC_PREFIX"
-	KafkaClientIDEnv                 = "KAFKA_CLIENT_ID"
+	KafkaClientIDEnv                = "KAFKA_CLIENT_ID"
 
 	// DefaultUsageTopicPrefix must match AppKafkaProperties.Usage.topicPrefix
 	// in MPilot so producers and consumers resolve the same per-tenant topic.
 	DefaultUsageTopicPrefix = "usage_events"
 	// DefaultBillingAlertTopicPrefix must match AppKafkaProperties.BillingAlert.topicPrefix.
 	DefaultBillingAlertTopicPrefix = "billing-alert"
-	// DefaultBalanceTopicPrefix must match AppKafkaProperties.BalanceUpdate.topicPrefix.
-	DefaultBalanceTopicPrefix = "m360.balance.update"
-	DefaultKafkaClientID      = "ai-gateway-kafka-ingest"
+	DefaultKafkaClientID           = "ai-gateway-kafka-ingest"
 )
 
 const (
