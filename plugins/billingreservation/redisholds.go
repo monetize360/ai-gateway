@@ -48,7 +48,7 @@ const (
 
 // errRedisBalancesUnavailable means this call cannot run against Redis (the tenant is not seeded for
 // the configured bucket count, the hold is not in Redis, or no balance publisher is wired). The caller
-// falls back to MPilot's wallet-hold API, which works on Postgres only and never changes Redis.
+// falls back to MPilot's wallet-hold API, which seeds the tenant when needed and places the hold in the same Redis.
 var errRedisBalancesUnavailable = errors.New("live balances are not available in Redis for this call")
 
 // errHoldNotInRedis is the errRedisBalancesUnavailable of a seeded tenant whose Redis has no such hold.
@@ -777,7 +777,7 @@ func (p *Plugin) republishHold(
 }
 
 // releaseHoldWithRetry releases the hold even when the request was cancelled, and tries again when Redis
-// fails: the wallet-hold API cannot free a hold that is in Redis. The hold is read first, because a
+// fails. The hold is read first, because a
 // release whose reply was lost makes the next one answer "not found", also inside the Redis client, which
 // resends commands itself. A hold that was there and is now gone counts as released, so that the caller
 // still publishes the release, unless rating captured it. If it expired or another call released it,

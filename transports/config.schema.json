@@ -1841,7 +1841,7 @@
                     },
                     "balance_redis": {
                       "type": "object",
-                      "description": "Redis that holds MPilot's live wallet balances (app.rating.redis-counter.*). When set, wallet holds and budget holds are placed there directly; the wallet-hold API serves only wallet holds that cannot run in Redis. Without it there are no budget holds.",
+                      "description": "Redis that holds MPilot's live wallet balances (app.rating.redis-counter.*). When set, wallet holds and budget holds are placed there directly; the wallet-hold API serves only wallet holds that the gateway cannot place itself, for example for a tenant that is not seeded. Without it there are no budget holds.",
                       "properties": {
                         "address": {
                           "description": "host:port, or a comma separated seed node list when cluster is true (plain string or env var reference).",

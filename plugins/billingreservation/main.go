@@ -75,8 +75,8 @@ type Config struct {
 	Authorization     *schemas.EnvVar   `json:"authorization,omitempty"`
 	AdditionalHeaders map[string]string `json:"additional_headers,omitempty"`
 	// BalanceRedis, when set, reserves and releases holds directly in the Redis that holds MPilot's
-	// live wallet balances. base_url stays required: the wallet-hold API serves every call that
-	// cannot run in Redis (an unseeded tenant, or a hold that still lives in Postgres).
+	// live wallet balances. base_url stays required: the wallet-hold API serves every call the gateway
+	// cannot run there itself, for example for a tenant that is not seeded.
 	BalanceRedis *BalanceRedisConfig `json:"balance_redis,omitempty"`
 }
 
