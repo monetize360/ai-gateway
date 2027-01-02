@@ -75,7 +75,9 @@ type redisGovernanceCache struct {
 	channel string
 	// balancePrefix is the live balance namespace; see RedisCacheConfig.BalanceKeyPrefix.
 	balancePrefix string
-	logger        interface {
+	// balanceLayouts remembers the "seeded" value per tenant; "" means not on Redis balances.
+	balanceLayouts sync.Map
+	logger         interface {
 		Debug(string, ...any)
 		Warn(string, ...any)
 	}
@@ -143,15 +145,18 @@ func newRedisGovernanceCache(cfg RedisCacheConfig, logger interface {
 			Password:    cfg.Password,
 			DialTimeout: cfg.ConnectTimeout,
 			TLSConfig:   tlsConfig,
+			// Without it a server that accepts connections but hangs ignores the caller's deadline.
+			ContextTimeoutEnabled: true,
 		})
 	} else {
 		client = redis.NewClient(&redis.Options{
-			Addr:        cfg.Address,
-			Username:    cfg.Username,
-			Password:    cfg.Password,
-			DB:          cfg.Database,
-			DialTimeout: cfg.ConnectTimeout,
-			TLSConfig:   tlsConfig,
+			Addr:                  cfg.Address,
+			Username:              cfg.Username,
+			Password:              cfg.Password,
+			DB:                    cfg.Database,
+			DialTimeout:           cfg.ConnectTimeout,
+			TLSConfig:             tlsConfig,
+			ContextTimeoutEnabled: true,
 		})
 	}
 	if cfg.BalanceKeyPrefix == "" {

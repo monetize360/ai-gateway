@@ -16,20 +16,20 @@ const (
 	gatewayPublishStageID = "a7c4e1b8-9d26-4f53-8c10-6e2b5a9d3f74"
 
 	billingPipelineErrorTable = "billing_pipeline_error__m"
-	pipelineErrorStatusFailed = "FAILED"
+	// pipelineErrorStatusUnchecked marks a request that passed while Redis was unavailable.
+	pipelineErrorStatusUnchecked = "UNCHECKED"
 
-	pipelineErrorTypePublishFailed = "PublishFailed"
+	pipelineErrorTypeBalanceUnchecked = "BalanceUnchecked"
 
 	maxPipelineErrorMessageLength = 4000
 	maxPipelineErrorPayloadChars  = 16384
 )
 
-// recordBillingPipelineError inserts a gateway usage-publish failure directly
-// into the tenant BillingPipelineError table. Recording is best-effort: a
-// write failure is logged and never returned to the caller.
+// recordBillingPipelineError inserts a usage event whose request passed unchecked into the tenant
+// BillingPipelineError table. Recording is best-effort: a write failure is logged and never returned to the caller.
 func (p *GovernancePlugin) recordBillingPipelineError(
 	ctx context.Context,
-	tenantID, errorType, errorMessage, externalTransactionID string,
+	tenantID, errorType, status, errorMessage, externalTransactionID string,
 	payload map[string]any,
 ) {
 	if p == nil || p.registry == nil || strings.TrimSpace(tenantID) == "" {
@@ -67,7 +67,7 @@ func (p *GovernancePlugin) recordBillingPipelineError(
 		truncatePipelineError(errorMessage, maxPipelineErrorMessageLength),
 		externalID,
 		payloadJSON,
-		pipelineErrorStatusFailed,
+		status,
 	).Error
 	if err != nil && p.logger != nil {
 		p.logger.Error("failed to record billing pipeline error (tenant=%s type=%s): %v", tenantID, errorType, err)

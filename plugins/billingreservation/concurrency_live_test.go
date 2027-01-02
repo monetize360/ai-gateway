@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -115,14 +116,7 @@ func TestLiveConcurrentReservesDoNotOverdraw(t *testing.T) {
 		t.Fatalf("holds=%d rejected=%d, want %d holds and %d rejections", held, rejected, wantHolds, requests-wantHolds)
 	}
 
-	balance, reserved, available, active := walletSnapshot(t, walletID)
-	t.Logf("after burst balance=%s reserved=%s available=%s active_holds=%s", balance, reserved, available, active)
-	if balance != "1.00000000" || reserved != "1.00000000" || available != "0.00000000" || active != strconv.Itoa(wantHolds) {
-		t.Fatalf("wallet overcommitted or under-held: balance=%s reserved=%s available=%s active=%s", balance, reserved, available, active)
-	}
-	if strings.HasPrefix(available, "-") {
-		t.Fatal("available balance went negative")
-	}
+	waitForWallet(t, walletID, "1.00000000", "1.00000000", "0.00000000")
 
 	providerErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "provider down"}}
 	for _, result := range results {
@@ -133,27 +127,36 @@ func TestLiveConcurrentReservesDoNotOverdraw(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	balance, reserved, available, active = walletSnapshot(t, walletID)
-	t.Logf("after release balance=%s reserved=%s available=%s active_holds=%s", balance, reserved, available, active)
-	if balance != "1.00000000" || reserved != "0.00000000" || available != "1.00000000" || active != "0" {
-		t.Fatalf("release did not restore the wallet: balance=%s reserved=%s available=%s active=%s", balance, reserved, available, active)
-	}
+	waitForWallet(t, walletID, "1.00000000", "0.00000000", "1.00000000")
 }
 
-func walletSnapshot(t *testing.T, walletID string) (balance, reserved, available, active string) {
+// waitForWallet waits until MPilot's balance sync has copied the expected amounts from Redis to Postgres.
+func waitForWallet(t *testing.T, walletID, wantBalance, wantReserved, wantAvailable string) {
+	t.Helper()
+	var balance, reserved, available string
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(time.Second) {
+		balance, reserved, available = walletSnapshot(t, walletID)
+		if balance == wantBalance && reserved == wantReserved && available == wantAvailable {
+			return
+		}
+	}
+	t.Fatalf("wallet balance=%s reserved=%s available=%s, want %s, %s, %s",
+		balance, reserved, available, wantBalance, wantReserved, wantAvailable)
+}
+
+func walletSnapshot(t *testing.T, walletID string) (balance, reserved, available string) {
 	t.Helper()
 	query := fmt.Sprintf(`SELECT to_char(w.balance, 'FM999999990.00000000'),
 		to_char(w.reserved_balance, 'FM999999990.00000000'),
-		to_char(w.available_balance, 'FM999999990.00000000'),
-		(SELECT COUNT(*) FROM wallet_hold h WHERE h.wallet_id = w.id AND h.status = 'ACTIVE')::text
+		to_char(w.available_balance, 'FM999999990.00000000')
 		FROM wallet__m w WHERE w.id = '%s'`, walletID)
 	out, err := exec.Command("psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "tenant2", "-tA", "-c", query).Output()
 	if err != nil {
 		t.Fatalf("wallet snapshot: %v", err)
 	}
 	fields := strings.Split(strings.TrimSpace(string(out)), "|")
-	if len(fields) != 4 {
+	if len(fields) != 3 {
 		t.Fatalf("wallet snapshot = %q", strings.TrimSpace(string(out)))
 	}
-	return fields[0], fields[1], fields[2], fields[3]
+	return fields[0], fields[1], fields[2]
 }

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/tenantstore"
 	kgo "github.com/twmb/franz-go/pkg/kgo"
@@ -29,14 +30,17 @@ type Pool struct {
 	registry tenantstore.Resolver
 	mu       sync.RWMutex
 	entries  map[string]*ProducerEntry
+	usage    *usageBuffer
 }
 
 // NewPool creates an empty producer pool.
-func NewPool(registry tenantstore.Resolver) *Pool {
-	return &Pool{
+func NewPool(registry tenantstore.Resolver, logger schemas.Logger) *Pool {
+	pool := &Pool{
 		registry: registry,
 		entries:  make(map[string]*ProducerEntry),
 	}
+	pool.usage = newUsageBuffer(pool.sendUsage, logger)
+	return pool
 }
 
 func poolKey(tenantID, connectionID, dataSourceID string) string {
@@ -88,23 +92,25 @@ func (p *Pool) GetOrCreate(ctx context.Context, tenantID, connectionID, dataSour
 // GetOrCreateStandard returns the environment-configured InferenceUsage producer for a tenant.
 // This path intentionally does not read integration connections or datasources.
 func (p *Pool) GetOrCreateStandard(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID, KafkaUsageTopicPrefixEnv, DefaultUsageTopicPrefix)
+	return p.getOrCreatePrefixedTopic(tenantID, topicPrefix(DefaultUsageTopicPrefix, KafkaUsageTopicPrefixEnv))
 }
 
 // GetOrCreateBillingAlert returns the producer for billing-alert_{tenantId}.
 func (p *Pool) GetOrCreateBillingAlert(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID, KafkaBillingAlertTopicPrefixEnv, DefaultBillingAlertTopicPrefix)
+	return p.getOrCreatePrefixedTopic(tenantID, topicPrefix(DefaultBillingAlertTopicPrefix, KafkaBillingAlertTopicPrefixEnv))
 }
 
-// GetOrCreateBalance returns the producer for mpilot.balance.update_{tenantId}, the topic the
-// MPilot balance engine applies to Postgres.
-func (p *Pool) GetOrCreateBalance(tenantID string) (*ProducerEntry, error) {
-	return p.getOrCreatePrefixedTopic(tenantID, KafkaBalanceTopicPrefixEnv, DefaultBalanceTopicPrefix)
+// topicPrefix returns the value of envName, or defaultPrefix when it is unset.
+func topicPrefix(defaultPrefix, envName string) string {
+	if prefix := strings.TrimSpace(os.Getenv(envName)); prefix != "" {
+		return prefix
+	}
+	return defaultPrefix
 }
 
 // getOrCreatePrefixedTopic caches a producer for prefix + "_" + tenantID.
 // The derivation matches MPilot's per-tenant topic helpers.
-func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefixEnv, defaultPrefix string) (*ProducerEntry, error) {
+func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefix string) (*ProducerEntry, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
 		return nil, fmt.Errorf("tenantID is required")
@@ -114,12 +120,8 @@ func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefixEnv, defaultPrefix strin
 	if err != nil {
 		return nil, err
 	}
-	topicPrefix := strings.TrimSpace(os.Getenv(prefixEnv))
-	if topicPrefix == "" {
-		topicPrefix = defaultPrefix
-	}
 	// prefix + "_" + tenantId, matching MPilot UsageKafkaTopics and BillingAlertKafkaTopics.
-	topic := topicPrefix + "_" + tenantID
+	topic := prefix + "_" + tenantID
 	key := standardPoolKey(tenantID, bootstrapServers, topic)
 
 	p.mu.RLock()
@@ -159,8 +161,9 @@ func (p *Pool) getOrCreatePrefixedTopic(tenantID, prefixEnv, defaultPrefix strin
 	return entry, nil
 }
 
-// Close closes all cached producers.
+// Close sends the usage still in memory, waiting at most usageFlushTimeout, and closes all cached producers.
 func (p *Pool) Close() {
+	p.usage.close(usageFlushTimeout)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, e := range p.entries {
@@ -374,20 +377,21 @@ func extractSecretText(v any) string {
 	return ""
 }
 
+func newRecord(topic, key string, value []byte) *kgo.Record {
+	rec := &kgo.Record{Topic: topic, Value: value}
+	if key != "" {
+		rec.Key = []byte(key)
+	}
+	return rec
+}
+
 // ProduceSync publishes a record and waits for broker acknowledgment.
 // Uses async Produce + callback so HTTP goroutines can pipeline in-flight records.
 func ProduceSync(ctx context.Context, entry *ProducerEntry, key string, value []byte) (topic string, partition int32, offset int64, err error) {
 	if entry == nil || entry.Client == nil {
 		return "", 0, 0, fmt.Errorf("kafka producer not available")
 	}
-	payload := append([]byte(nil), value...)
-	rec := &kgo.Record{
-		Topic: entry.Topic,
-		Value: payload,
-	}
-	if key != "" {
-		rec.Key = []byte(key)
-	}
+	rec := newRecord(entry.Topic, key, append([]byte(nil), value...))
 
 	produceCtx, cancel := context.WithTimeout(ctx, ProduceTimeout)
 	defer cancel()

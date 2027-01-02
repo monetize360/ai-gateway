@@ -27,24 +27,78 @@ refreshes; Redis values never overwrite them.
 
 Budget spend (`BudgetUsage.current_usage`) and wallet balances are live values in Redis.
 MPilot rating moves them under `mpilot:rcounter:{<tenant_id>}:` and, with more than one bucket,
-`mpilot:rcounter:{<tenant_id>:<b>}:` (see GOVERNANCE_REDIS_HANDOFF.md, "Redis balances"),
-Postgres follows through the balance engine, and after each batch commits MPilot copies the
-changed `balance`, `reserved_balance`, `available_balance`, `current_usage` and `last_reset`
-fields into the governance envelopes and bumps the version, at most once per tenant per second.
-When a Redis version is applied, spend and balances are taken from the Redis envelope. The
-periodic Postgres spend read-back (`tenant_store.refresh_interval_seconds`) stays only for tenants
-that MPilot has not moved to Redis balances. A tenant is on Redis balances when
+`mpilot:rcounter:{<tenant_id>:<b>}:`. A job in MPilot copies them to Postgres every few seconds. The
+governance envelopes carry only the amounts of the last edit or reload. The periodic
+Postgres spend read-back (`tenant_store.refresh_interval_seconds`) stays only for tenants that
+MPilot has not moved to Redis balances. A tenant is on Redis balances when
 `<balance key prefix>:{<tenant_id>}:seeded` exists (prefix: `governance_cache.balance_key_prefix`
 on the Go side, default `mpilot:rcounter`). For such a tenant the Gateway does not read budget usages
 from Postgres at all and does not persist budget period resets; MPilot rating owns both.
 
+### Amount checks
+
+For a tenant on Redis balances every request is checked against the amounts in Redis, not against the
+in-memory copy. Governance reads all budgets that apply to the request and the prepaid wallet in one pipeline
+(`cur`, `ps` of `b:<id>`; `bal`, `res` of `w:<id>`), before each attempt. Limits, soft-limit flags and account
+links still come from the in-memory configuration. Routing rules that test `budget_used` and the billing alert
+scan read the same live amounts.
+
+- **Redis is unreachable** (no connection, no answer within 250 ms, or a server that is loading, failing over or
+  full): the request passes without an amount check, whatever `fail_closed` says. Access, model and rate-limit
+  checks still apply. Usage is published to Kafka as usual, and the request is also stored with its usage in the
+  tenant's `billing_pipeline_error__m` table (`error_type = 'BalanceUnchecked'`, `status = 'UNCHECKED'`).
+  Those rows are a record, not a queue: the usage is rated from Kafka. An alert scan is left to the next minute.
+- **Redis answers with an error**, for example a missing ACL rule: the last loaded amounts are checked and the
+  error is logged.
+- **The amount is not in Redis** (a budget without a scoped account, or keys being moved to another
+  `bucket-count`): the last loaded amount is checked.
+
+A tenant whose amounts are owned by Postgres is always checked against the last loaded amounts.
+
+### Budget holds
+
+With `balance_redis` configured, the `billing-reservation` plugin also holds the estimated cost of a request on
+every hard-limited budget it counts toward, for prepaid and postpaid accounts. A request is refused with
+`402 budget_exceeded` when spend, holds of other requests and its own estimate exceed the limit, so parallel requests
+cannot pass a limit together. The hold is placed directly in Redis (`budget-holds.lua`, a copy of MPilot's file)
+under the request id. MPilot rating drops it in the same step that adds the real cost. A request that fails without
+usage releases it at once, and any other hold lapses after `hold_ttl_seconds`, for example when the usage costs
+nothing. A fallback attempt keeps, replaces or drops the hold of the attempt before it.
+
+MPilot must run a release that knows budget holds before the gateway places them. An older rating leaves every hold
+in place until it expires, which blocks budgets too early.
+
+### Wallet holds
+
 The `billing-reservation` plugin reserves and releases wallet holds directly in that Redis when
 `balance_redis` is configured (`address`, `username`, `password`, `database`, `tls`, `key_prefix`,
-`bucket_count`, `cluster`, `publish_timeout_ms`). It publishes the matching balance update to `mpilot.balance.update_<tenant>`
-(`KAFKA_BALANCE_TOPIC_PREFIX`) so Postgres follows, and falls back to the wallet-hold API for
-tenants that are not seeded for the configured `bucket_count`. MPilot writes the bucket count as the
-value of `{<tenant_id>}:seeded` and of every `{<tenant_id>:<b>}:seeded`; the reserve and release script
-checks the marker of the bucket it writes.
+`bucket_count`, `cluster`), and falls back to the wallet-hold API for tenants that are not seeded for the configured
+`bucket_count`. Holds exist only in Redis: nothing is published to Kafka for them, so holds keep working while Kafka is
+down. MPilot writes the bucket count as the value of `{<tenant_id>}:seeded` and of every `{<tenant_id>:<b>}:seeded`; the
+reserve and release script checks the marker of the bucket it writes. While MPilot moves a wallet to another bucket the
+script answers `WALLET_MOVING`, and the plugin retries until its `timeout_ms`.
+
+Both calls are safe to repeat. A repeated reserve returns the same hold. Redis remembers a released hold for about ten
+minutes, so a repeated release changes nothing, and it never frees a newer hold of the same request. A hold that is
+never released or charged expires at its TTL. Run this Redis with `maxmemory-policy noeviction`, a replica and
+persistence: holds in flight are lost with its data.
+
+Usage that Kafka does not take is kept in the memory of the gateway instance that served the request and tried again
+every 5 seconds until Kafka takes it. While a tenant has usage waiting, its new usage joins it. MPilot rates each
+`externalTransactionId` once, so an event that is sent twice is charged once. Nothing is written to MPilot, so usage
+is lost, and never billed, when:
+
+- the instance crashes or is killed while usage waits. A normal shutdown tries once more for 10 seconds, then logs how
+  many events are lost;
+- more than 256 MiB waits in one instance, roughly 300,000 requests. Each event lost this way is logged.
+
+Each hold goes on the wallet rating will debit: governance resolves the leaf billing account of the request's
+organization and that account's wallet for the model's service, or its wallet without a service. Requests of a
+postpaid account take no hold. `tenant_funding` is used only when the governance plugin is not loaded.
+
+Usage that costs more than its hold is debited in full, so a wallet can go below zero (the estimate uses
+catalog prices, not the customer's rate card). `allow_overage: false` makes rating reject such usage instead;
+the request is then not debited.
 
 Configuration lives at `tenant_store.governance_cache`:
 
@@ -80,8 +134,8 @@ wallet holds route to `{<tenant_id>:<b>}` alongside MPilot's rating debits; the 
 live-balance check (`<balance_key_prefix>:{<tenant_id>}:seeded`) stays unchanged.
 
 Use a Redis ACL scoped to the configured key prefix and channel, plus read access to
-`<balance_key_prefix>:*:seeded`. MPilot writes that marker to the same Redis as the governance keys, and
-the gateway does not apply a tenant's Redis snapshot while it cannot read it. `balance_redis` needs read
+`<balance_key_prefix>:*`. MPilot writes the live amounts and their `seeded` markers to the same Redis as the governance keys, and
+the gateway does not apply a tenant's Redis snapshot while it cannot read the marker. `balance_redis` needs read
 and write access to `<key_prefix>:*`. Redis data can
 contain provider and virtual-key configuration; do not expose it through logs,
 metrics, or general-purpose Redis clients.

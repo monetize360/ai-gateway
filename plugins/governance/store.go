@@ -60,6 +60,10 @@ type LocalGovernanceStore struct {
 	// Redis. Spend and balances then come from the Redis envelopes, Postgres is never read for
 	// them, and spend resets are left to MPilot rating (which also writes the ledger).
 	redisBalances atomic.Bool
+	// liveBalanceReader reads this tenant's current amounts from Redis; nil without a governance cache.
+	// It and tenantID are set before the store is shared.
+	liveBalanceReader liveBalanceReader
+	tenantID          string
 
 	// spendMu serializes every write of BudgetUsage spend from the database
 	// (full loads, Redis applies, and the periodic spend refresh) so an older
@@ -249,6 +253,9 @@ type GovernanceStore interface {
 	CheckAccountBudgetUsage(ctx context.Context, accountID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckAccountHierarchyBudgetUsage(ctx context.Context, orgID string, request *EvaluationRequest, baselines map[string]float64) (Decision, error)
 	CheckPrepaidWallet(ctx context.Context, orgID string, serviceID string) (Decision, error)
+	// ResolvePrepaidWallet returns the leaf billing account of orgID and the wallet rating debits for
+	// serviceID. prepaid is false, with no ids, when the account is postpaid and rating debits no wallet.
+	ResolvePrepaidWallet(orgID string, serviceID string) (accountID, walletID string, prepaid bool, err error)
 	// CheckLeafAccountExternalID rejects when the org has no billing account, the leaf
 	// account cannot be loaded, or that account has no external_id. Multiple accounts
 	// return DecisionAccountAmbiguous.
@@ -1686,9 +1693,14 @@ func (gs *LocalGovernanceStore) CheckBudgetUsage(ctx context.Context, entityWise
 		baselines = map[string]float64{}
 	}
 	now := time.Now()
+	balances := requestBalancesFrom(ctx)
 	for entity, usages := range entityWiseUsages {
 		for _, usage := range usages {
 			if usage == nil {
+				continue
+			}
+			usage, checkable := balances.currentBudgetUsage(usage)
+			if !checkable {
 				continue
 			}
 			if isBudgetUsagePeriodExpired(usage, now) {
@@ -2105,10 +2117,35 @@ func (gs *LocalGovernanceStore) CheckPrepaidWallet(ctx context.Context, orgID st
 	if wallet == nil {
 		return DecisionWalletInsufficient, fmt.Errorf("account %s has no eligible wallet", accountIDs[0])
 	}
-	if leafAccount.IsPrepaid && walletFunds(wallet) <= 0 {
+	wallet, checkable := requestBalancesFrom(ctx).currentWallet(wallet)
+	if leafAccount.IsPrepaid && checkable && walletFunds(wallet) <= 0 {
 		return DecisionWalletInsufficient, fmt.Errorf("prepaid account %s wallet has no remaining funds", accountIDs[0])
 	}
 	return DecisionAllow, nil
+}
+
+// ResolvePrepaidWallet resolves the account and wallet the same way rating does for a usage event.
+func (gs *LocalGovernanceStore) ResolvePrepaidWallet(orgID string, serviceID string) (string, string, bool, error) {
+	orgID = strings.TrimSpace(orgID)
+	accountIDs, unique := gs.accountHierarchyIDs(orgID)
+	if !unique {
+		return "", "", false, fmt.Errorf("multiple accounts for organization %s", orgID)
+	}
+	if len(accountIDs) == 0 {
+		return "", "", false, fmt.Errorf("no billing account for organization %s", orgID)
+	}
+	leafAccount := gs.loadAccount(accountIDs[0])
+	if leafAccount == nil {
+		return "", "", false, fmt.Errorf("billing account %s for organization %s could not be loaded", accountIDs[0], orgID)
+	}
+	if !leafAccount.IsPrepaid {
+		return "", "", false, nil
+	}
+	wallet := gs.pickWalletForAccount(leafAccount.ID, strings.TrimSpace(serviceID))
+	if wallet == nil {
+		return "", "", false, fmt.Errorf("account %s has no eligible wallet", leafAccount.ID)
+	}
+	return leafAccount.ID, wallet.ID, true, nil
 }
 
 func (gs *LocalGovernanceStore) pickWalletForAccount(accountID, serviceID string) *configstoreTables.TableWallet {
@@ -2154,6 +2191,11 @@ func (gs *LocalGovernanceStore) reindexWalletsByAccount() {
 		index[accountID] = append(index[accountID], wallet)
 		return true
 	})
+	// Rating takes the first match in wallet id order, so an account with several matching wallets
+	// must be read in that order here too.
+	for _, accountWallets := range index {
+		sort.Slice(accountWallets, func(i, j int) bool { return accountWallets[i].ID < accountWallets[j].ID })
+	}
 	gs.walletsMu.Lock()
 	gs.walletsByAccountID = index
 	gs.walletsMu.Unlock()
@@ -2511,8 +2553,8 @@ func (gs *LocalGovernanceStore) ResetExpiredBudgetUsages(ctx context.Context, sn
 		return nil
 	}
 	if gs.redisBalances.Load() {
-		// MPilot rating resets the period in Redis with the first charge after it ends, and the
-		// balance engine writes the Postgres row and the ledger entry. The in-memory reset above
+		// MPilot rating resets the period in Redis with the first charge after it ends, and its balance
+		// sync writes the Postgres row and the ledger entry. The in-memory reset above
 		// only keeps this node from enforcing an expired period's spend.
 		return nil
 	}
@@ -4593,49 +4635,14 @@ func (gs *LocalGovernanceStore) GetRoutingProgram(ctx context.Context, rule *con
 // chain of the key's organization. An organization mapped to several accounts is skipped —
 // PreLLM rejects that ambiguity, and routing must not guess which account applies.
 func (gs *LocalGovernanceStore) budgetUsagesForRequest(model string, provider schemas.ModelProvider, vk *configstoreTables.TableVirtualKey) []*configstoreTables.TableBudgetUsage {
-	var usages []*configstoreTables.TableBudgetUsage
-	appendScope := func(match func(*configstoreTables.TableBudgetUsage) bool) {
-		for _, scoped := range gs.collectBudgetUsagesByOwnerFK("Request", match) {
-			usages = append(usages, scoped...)
-		}
-	}
-	var accountIDs []string
+	var userIDs, accountIDs []string
 	if vk != nil {
 		accountIDs = gs.BillingAccountIDs(vk.GovernanceScopeOrgIDString())
-	}
-	if serviceID := gs.ResolveConfigModelServiceID(provider, model); serviceID != "" {
-		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.ServiceID != nil && *u.ServiceID == serviceID && budgetAppliesToAccounts(u, accountIDs)
-		})
-	}
-	if providerID := gs.ResolveConfigProviderID(provider); providerID != "" {
-		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.ProviderID != nil && *u.ProviderID == providerID && budgetAppliesToAccounts(u, accountIDs)
-		})
-	}
-	if vk == nil {
-		return usages
-	}
-	if vk.UserID != nil {
-		if userID := strings.TrimSpace(*vk.UserID); userID != "" {
-			appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-				return u.UserID != nil && *u.UserID == userID && budgetAppliesToAccounts(u, accountIDs)
-			})
-			if leafID := gs.orgUnitIDForUser(userID); leafID != "" {
-				for _, orgUnitID := range gs.orgUnitHierarchyIDs(leafID) {
-					appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-						return u.OrgUnitID != nil && *u.OrgUnitID == orgUnitID && budgetAppliesToAccounts(u, accountIDs)
-					})
-				}
-			}
+		if vk.UserID != nil {
+			userIDs = uniqueNonEmptyStrings(strings.TrimSpace(*vk.UserID))
 		}
 	}
-	for _, accountID := range accountIDs {
-		appendScope(func(u *configstoreTables.TableBudgetUsage) bool {
-			return u.AccountID != nil && *u.AccountID == accountID
-		})
-	}
-	return usages
+	return gs.requestBudgetUsages(model, provider, userIDs, accountIDs)
 }
 
 // GetBudgetAndRateLimitStatus returns the current budget and rate limit status for provider and model combination
@@ -4698,7 +4705,7 @@ func (gs *LocalGovernanceStore) GetBudgetAndRateLimitStatus(ctx context.Context,
 	}
 
 	// Budget status comes from the BudgetUsage rows governing this request.
-	applyBudgetUsageStatus(gs.budgetUsagesForRequest(model, provider, vk), budgetBaselines, result)
+	applyBudgetUsageStatus(gs.liveBudgetUsages(ctx, gs.budgetUsagesForRequest(model, provider, vk)), budgetBaselines, result)
 	return result
 }
 

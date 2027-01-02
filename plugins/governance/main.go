@@ -83,6 +83,8 @@ type inferenceUsageSnapshot struct {
 	ReasoningTokens     int
 	DurationMs          int64
 	APILatencyMs        int64
+	// BalanceUnchecked says why the request passed without a budget and wallet check; empty when it was checked.
+	BalanceUnchecked string
 }
 
 // semanticNoSuitableModelHTTPResponse short-circuits Auto semantic failures so the
@@ -559,6 +561,17 @@ func (p *GovernancePlugin) getStoreAndResolverForContext(ctx context.Context) (G
 		return nil, nil
 	}
 	return comp.store, comp.resolver
+}
+
+// ResolvePrepaidFunding returns the account and wallet rating debits when orgID uses provider/model.
+// prepaid is false when the billing account is postpaid, so there is no wallet to hold funds on.
+func (p *GovernancePlugin) ResolvePrepaidFunding(ctx context.Context, orgID, provider, model string) (accountID, walletID string, prepaid bool, err error) {
+	comp := p.getComponentsForContext(ctx)
+	if comp == nil || comp.store == nil {
+		return "", "", false, fmt.Errorf("governance data is not loaded for this tenant")
+	}
+	serviceID := comp.store.ResolveConfigModelServiceID(schemas.ModelProvider(provider), model)
+	return comp.store.ResolvePrepaidWallet(orgID, serviceID)
 }
 
 // SetUsageEventPublisher injects the Kafka InferenceUsage publisher (HTTP transport).
@@ -2199,6 +2212,7 @@ func snapshotInferenceUsage(ctx context.Context, result *schemas.BifrostResponse
 		ReasoningTokens:     reasoningTokens,
 		DurationMs:          durationMs,
 		APILatencyMs:        responseLatencyMs(result),
+		BalanceUnchecked:    balanceUncheckedReason(ctx),
 	}
 }
 
@@ -2380,8 +2394,10 @@ func (p *GovernancePlugin) publishInferenceUsage(comp *tenantGovernanceComponent
 	publishCtx, cancel := context.WithTimeout(context.Background(), inferenceUsagePublishTimeout)
 	defer cancel()
 	if err := p.usagePublisher.PublishUsage(publishCtx, snap.TenantID, billingAccountRef, message); err != nil {
-		p.logger.Error("failed to publish InferenceUsage to kafka (request_id=%s): %v", snap.RequestID, err)
-		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypePublishFailed, err.Error(), externalTransactionID, message)
+		p.logger.Error("lost InferenceUsage (tenant=%s external_transaction_id=%s): %v", snap.TenantID, externalTransactionID, err)
+	}
+	if snap.BalanceUnchecked != "" {
+		p.recordBillingPipelineError(context.Background(), snap.TenantID, pipelineErrorTypeBalanceUnchecked, pipelineErrorStatusUnchecked, snap.BalanceUnchecked, externalTransactionID, message)
 	}
 }
 

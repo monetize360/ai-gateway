@@ -213,6 +213,8 @@ func (p *GovernancePlugin) buildTenantGovernanceComponents(ctx context.Context, 
 		p.logger.Debug("failed to initialise governance store for tenant %s: %v", tenantID, err)
 		return nil, false
 	}
+	store.tenantID = tenantID
+	store.liveBalanceReader, _ = p.redisCache.(liveBalanceReader)
 	resolver := NewBudgetResolver(store, p.modelCatalog, p.logger, p.inMemoryStore)
 	tracker := NewUsageTracker(p.ctx, store, resolver, configStore, p.logger)
 	tracker.SetTenantID(tenantID)

@@ -10,16 +10,13 @@ const (
 	KafkaBootstrapServersEnv        = "KAFKA_BOOTSTRAP_SERVERS"
 	KafkaUsageTopicPrefixEnv        = "KAFKA_USAGE_TOPIC_PREFIX"
 	KafkaBillingAlertTopicPrefixEnv = "KAFKA_BILLING_ALERT_TOPIC_PREFIX"
-	KafkaBalanceTopicPrefixEnv      = "KAFKA_BALANCE_TOPIC_PREFIX"
 	KafkaClientIDEnv                = "KAFKA_CLIENT_ID"
 
 	// DefaultUsageTopicPrefix must match AppKafkaProperties.Usage.topicPrefix
 	// in MPilot so producers and consumers resolve the same per-tenant topic.
-	DefaultUsageTopicPrefix = "inference-usage"
+	DefaultUsageTopicPrefix = "usage_events"
 	// DefaultBillingAlertTopicPrefix must match AppKafkaProperties.BillingAlert.topicPrefix.
 	DefaultBillingAlertTopicPrefix = "billing-alert"
-	// DefaultBalanceTopicPrefix must match AppKafkaProperties.BalanceUpdate.topicPrefix.
-	DefaultBalanceTopicPrefix = "mpilot.balance.update"
 	DefaultKafkaClientID           = "ai-gateway-kafka-ingest"
 )
 

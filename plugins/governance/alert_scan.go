@@ -105,7 +105,7 @@ func (gs *LocalGovernanceStore) applyAlertThresholdDelta(rows []configstoreTable
 	gs.alertThresholdsByTarget = indexAlertThresholds(gs.alertThresholdsByID)
 }
 
-// ScanAlertThresholds compares enabled thresholds to the cached budget and wallet rows.
+// ScanAlertThresholds compares enabled thresholds to the live budget and wallet amounts.
 // The database is touched only when a line is newly crossed, a wallet breach clears, or a claim is read back.
 func (gs *LocalGovernanceStore) ScanAlertThresholds(ctx context.Context) []BillingAlertEvent {
 	if gs == nil || gs.configStore == nil {
@@ -120,6 +120,10 @@ func (gs *LocalGovernanceStore) ScanAlertThresholds(ctx context.Context) []Billi
 		return nil
 	}
 
+	ctx, ok := gs.withLiveAlertAmounts(ctx, gs.alertThresholdsByTarget)
+	if !ok {
+		return nil
+	}
 	var events []BillingAlertEvent
 	for _, thresholds := range gs.alertThresholdsByTarget {
 		for _, threshold := range thresholds {
@@ -180,6 +184,7 @@ func (gs *LocalGovernanceStore) evaluateBudgetThresholdLocked(ctx context.Contex
 	if !ok || usage == nil || usage.Deleted || usage.MaxLimit <= 0 {
 		return BillingAlertEvent{}, false
 	}
+	usage, _ = requestBalancesFrom(ctx).currentBudgetUsage(usage)
 	// The reset worker owns an elapsed window. Skip it so this minute scan cannot
 	// alert on spend that is about to be zeroed and moved to the next period.
 	if isBudgetUsagePeriodExpired(usage, time.Now()) {
@@ -211,6 +216,7 @@ func (gs *LocalGovernanceStore) evaluateWalletThresholdLocked(ctx context.Contex
 	if !ok || wallet == nil || wallet.Deleted {
 		return BillingAlertEvent{}, false
 	}
+	wallet, _ = requestBalancesFrom(ctx).currentWallet(wallet)
 	balance := walletFunds(wallet)
 	periodKey := configstoreTables.WalletAlertPeriodKey
 	if balance >= threshold.ThresholdValue {

@@ -25,13 +25,13 @@ type KafkaIngestHandler struct {
 
 // NewKafkaIngestHandler creates a Kafka ingest handler with its own producer pool.
 func NewKafkaIngestHandler(registry tenantstore.Resolver) *KafkaIngestHandler {
-	return NewKafkaIngestHandlerWithPool(registry, kafkainject.NewPool(registry), kafkainject.NewSchemaCache(registry))
+	return NewKafkaIngestHandlerWithPool(registry, kafkainject.NewPool(registry, logger), kafkainject.NewSchemaCache(registry))
 }
 
 // NewKafkaIngestHandlerWithPool creates a Kafka ingest handler that shares a producer pool.
 func NewKafkaIngestHandlerWithPool(registry tenantstore.Resolver, pool *kafkainject.Pool, schemaCache *kafkainject.SchemaCache) *KafkaIngestHandler {
 	if pool == nil {
-		pool = kafkainject.NewPool(registry)
+		pool = kafkainject.NewPool(registry, logger)
 	}
 	if schemaCache == nil {
 		schemaCache = kafkainject.NewSchemaCache(registry)
@@ -60,7 +60,7 @@ func (h *KafkaIngestHandler) RegisterRoutes(r *router.Router, middlewares ...sch
 	r.POST("/v1/ingest/kafka", lib.ChainMiddlewares(h.ingest, middlewares...))
 }
 
-// Close releases cached Kafka producers.
+// Close sends the usage still in memory and releases cached Kafka producers.
 func (h *KafkaIngestHandler) Close() {
 	if h.pool != nil {
 		h.pool.Close()

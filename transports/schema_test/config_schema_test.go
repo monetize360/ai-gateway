@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -768,4 +769,28 @@ func TestSchemaBedrockKeyConfigSTSFields(t *testing.T) {
 			t.Error("bedrock config with unknown fields should fail schema validation (additionalProperties: false)")
 		}
 	})
+}
+
+func TestSchemaBillingReservationBalanceRedis(t *testing.T) {
+	compiled := compileSchema(t)
+	tests := []struct {
+		name      string
+		config    string
+		wantError bool
+	}{
+		{name: "all fields", config: `{"allow_overage":false,"balance_redis":{"address":"env.REDIS_ADDRESS","username":"u","password":"env.REDIS_PASSWORD","database":0,"tls":true,"cluster":true,"key_prefix":"mpilot:rcounter","bucket_count":48}}`},
+		{name: "address only", config: `{"balance_redis":{"address":"localhost:6379"}}`},
+		{name: "missing address", config: `{"balance_redis":{"bucket_count":48}}`, wantError: true},
+		{name: "too many buckets", config: `{"balance_redis":{"address":"localhost:6379","bucket_count":257}}`, wantError: true},
+		{name: "unknown field", config: `{"balance_redis":{"address":"localhost:6379","buckets":48}}`, wantError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pluginConfig := `{"base_url":"https://mpilot.example",` + strings.TrimPrefix(tt.config, "{")
+			err := validateConfig(t, compiled, `{"plugins":[{"name":"billing-reservation","enabled":true,"config":`+pluginConfig+`}]}`)
+			if tt.wantError != (err != nil) {
+				t.Fatalf("validation error = %v, want error %v", err, tt.wantError)
+			}
+		})
+	}
 }

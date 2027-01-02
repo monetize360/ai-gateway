@@ -71,7 +71,7 @@ func TestPluginReservesWithRequestIdempotency(t *testing.T) {
 	wantAmount := strconv.FormatFloat(10_000*outputRate+40*outputRate, 'f', 8, 64)
 	if reserve.AccountID != "account-1" || reserve.WalletID != "wallet-1" ||
 		reserve.RequestID != "request-1" || reserve.Amount != wantAmount ||
-		reserve.TTLSeconds != defaultHoldTTLSeconds || reserve.AllowOverage {
+		reserve.TTLSeconds != defaultHoldTTLSeconds || !reserve.AllowOverage {
 		t.Fatalf("reserve = %+v, want amount %s ttl %d", reserve, wantAmount, defaultHoldTTLSeconds)
 	}
 	// A successful completion stays held so rating can capture it.
@@ -258,7 +258,7 @@ func TestPluginReplacesHoldWhenFallbackEstimateIsHigher(t *testing.T) {
 		t.Fatalf("reserves=%d release=%q, want 2 reserves and /reserve/hold-1/release", len(reserves), releasePath)
 	}
 	wantAmount := strconv.FormatFloat(10_000*expensiveRate+1*expensiveRate, 'f', 8, 64)
-	if reserves[1].Amount != wantAmount || reserves[1].RequestID != "request-1" || reserves[1].AllowOverage {
+	if reserves[1].Amount != wantAmount || reserves[1].RequestID != "request-1" || !reserves[1].AllowOverage {
 		t.Fatalf("replacement reserve = %+v, want amount %s", reserves[1], wantAmount)
 	}
 	if releaseRequestID != "request-1" {

@@ -1112,26 +1112,60 @@ func (s *BifrostHTTPServer) updatePluginErrorStatus(name, step string, originalE
 	return originalErr
 }
 
-// wireKafkaPublishers attaches the Kafka publishers to a plugin that publishes usage or balance updates.
+// wireUsagePublisher attaches the Kafka publisher to the governance plugin, which publishes usage.
 // It does nothing for other plugins, or when Kafka is not set up (no tenant store, or still starting).
-func (s *BifrostHTTPServer) wireKafkaPublishers(plugin schemas.BasePlugin) {
+func (s *BifrostHTTPServer) wireUsagePublisher(plugin schemas.BasePlugin) {
 	if s.KafkaIngestHandler == nil {
 		return
 	}
-	switch typedPlugin := plugin.(type) {
-	case *governance.GovernancePlugin:
-		typedPlugin.SetUsageEventPublisher(s.KafkaIngestHandler.UsagePublisher())
+	if governancePlugin, ok := plugin.(*governance.GovernancePlugin); ok {
+		governancePlugin.SetUsageEventPublisher(s.KafkaIngestHandler.UsagePublisher())
 		logger.Info("governance InferenceUsage kafka publisher wired")
-	case *billingreservation.Plugin:
-		typedPlugin.SetBalanceEventPublisher(s.KafkaIngestHandler.UsagePublisher())
-		logger.Info("billing reservation balance-update kafka publisher wired")
+	}
+}
+
+// prepaidFundingResolver finds the wallet of a request with the governance plugin that is loaded at the
+// time of the request, so reloading governance needs no new wiring. It is nil without that plugin.
+func (s *BifrostHTTPServer) prepaidFundingResolver() billingreservation.FundingResolver {
+	if _, err := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName); err != nil {
+		return nil
+	}
+	return governanceFundingResolver{config: s.Config}
+}
+
+type governanceFundingResolver struct{ config *lib.Config }
+
+var _ billingreservation.BudgetHoldResolver = governanceFundingResolver{}
+
+func (r governanceFundingResolver) ResolvePrepaidFunding(ctx context.Context, orgID, provider, model string) (string, string, bool, error) {
+	govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName)
+	if err != nil {
+		return "", "", false, err
+	}
+	return govPlugin.ResolvePrepaidFunding(ctx, orgID, provider, model)
+}
+
+func (r governanceFundingResolver) ResolveBudgetHolds(ctx context.Context) (string, map[string][]string) {
+	govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName)
+	if err != nil {
+		return "", nil
+	}
+	return govPlugin.ResolveBudgetHolds(ctx)
+}
+
+func (r governanceFundingResolver) MarkBalanceUnchecked(ctx *schemas.BifrostContext, reason string) {
+	if govPlugin, err := lib.FindPluginAs[*governance.GovernancePlugin](r.config, governance.PluginName); err == nil {
+		govPlugin.MarkBalanceUnchecked(ctx, reason)
 	}
 }
 
 // SyncLoadedPlugin syncs a loaded plugin to the Bifrost client and updates the plugin status
 func (s *BifrostHTTPServer) SyncLoadedPlugin(ctx context.Context, name string, plugin schemas.BasePlugin, placement *schemas.PluginPlacement, order *int) error {
+	if reservationPlugin, ok := plugin.(*billingreservation.Plugin); ok {
+		reservationPlugin.SetFundingResolver(s.prepaidFundingResolver())
+	}
 	// Startup wires the publishers only once, so a new instance needs them before it takes requests.
-	s.wireKafkaPublishers(plugin)
+	s.wireUsagePublisher(plugin)
 	// 2. Register (replaces old version atomically)
 	if err := s.Config.ReloadPlugin(plugin); err != nil {
 		return s.updatePluginErrorStatus(plugin.GetName(), "registering", err)
@@ -1730,14 +1764,14 @@ func (s *BifrostHTTPServer) Bootstrap(ctx context.Context) error {
 		if _, err := kafkainject.StandardBootstrapServers(); err != nil {
 			return fmt.Errorf("failed to initialize kafka usage publish: %w", err)
 		}
-		kafkaPool := kafkainject.NewPool(s.Config.Registry())
+		kafkaPool := kafkainject.NewPool(s.Config.Registry(), logger)
 		kafkaSchemaCache := kafkainject.NewSchemaCache(s.Config.Registry())
 		s.KafkaIngestHandler = handlers.NewKafkaIngestHandlerWithPool(s.Config.Registry(), kafkaPool, kafkaSchemaCache)
 		if govPlugin, govErr := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName); govErr == nil {
-			s.wireKafkaPublishers(govPlugin)
+			s.wireUsagePublisher(govPlugin)
 		}
 		if reservationPlugin, reservationErr := lib.FindPluginAs[*billingreservation.Plugin](s.Config, billingreservation.PluginName); reservationErr == nil {
-			s.wireKafkaPublishers(reservationPlugin)
+			reservationPlugin.SetFundingResolver(s.prepaidFundingResolver())
 		}
 		if len(s.Config.TenantStore.AdminJWTKey) > 0 {
 			ingestAuth := handlers.NewIngestAuthMiddleware(s.Config.TenantStore.AdminJWTKey)
@@ -1794,10 +1828,6 @@ func (s *BifrostHTTPServer) Start() error {
 			logger.Info("closing realtime transport sessions...")
 			s.IntegrationHandler.Close()
 		}
-		if s.KafkaIngestHandler != nil {
-			logger.Info("closing kafka ingest producers...")
-			s.KafkaIngestHandler.Close()
-		}
 		// Create shutdown context with timeout
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -1851,6 +1881,11 @@ func (s *BifrostHTTPServer) Start() error {
 			logger.Info("cleanup completed")
 		case <-shutdownCtx.Done():
 			logger.Warn("cleanup timed out after 30 seconds")
+		}
+		// Last, because requests publish their usage until the client has shut down.
+		if s.KafkaIngestHandler != nil {
+			logger.Info("sending buffered usage and closing kafka producers...")
+			s.KafkaIngestHandler.Close()
 		}
 
 	case err := <-errChan:
